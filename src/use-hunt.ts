@@ -123,6 +123,18 @@ export function useHunt() {
     setErr('The team code was accepted, but your team did not load. Try again.')
   }
 
+  /** Signs out so this browser can join a different team. Returns an error message, or null. */
+  const leave = async (): Promise<string | null> => {
+    const { error } = await sb.auth.signOut()
+    if (error) return error.message
+    setMe(null)
+    setJudgeId(null)
+    setSubs([])
+    setErr('')
+    setScreen('join')
+    return null
+  }
+
   const judgeLogin = async (pin: string) => {
     const { data, error } = await sb.rpc('judge_login', { p_pin: pin })
     if (error || !data) return setErr('Wrong judge PIN')
@@ -164,6 +176,26 @@ export function useHunt() {
     }
   }
 
+  /** Removes this team's photo without uploading a replacement. */
+  const removePhoto = async (s: SubmissionWithRefs): Promise<string | null> => {
+    const teamId = me?.fk_team_id
+    if (!me || !teamId) return 'Join a team first'
+    if (s.fk_team_id !== teamId) return 'That photo belongs to another team'
+    setBusy(b => ({ ...b, [s.fk_item_id]: true }))
+    try {
+      const { data, error } = await sb.from('submissions').delete().eq('submission_id', s.submission_id).select('submission_id')
+      if (error) throw error
+      if (!data?.length) throw new Error('Couldn’t delete that photo')
+      if (s.photo_path) await sb.storage.from('photos').remove([s.photo_path])
+      await loadSubs()
+      return null
+    } catch (e) {
+      return errMsg(e)
+    } finally {
+      setBusy(b => ({ ...b, [s.fk_item_id]: false }))
+    }
+  }
+
   /** Judges only. Returns an error message, or null on success. */
   const review = async (s: SubmissionWithRefs, status: SubmissionStatus): Promise<string | null> => {
     if (!judgeId) return 'Judges only'
@@ -176,5 +208,5 @@ export function useHunt() {
     return null
   }
 
-  return { screen, me, judge: judgeId !== null, items, subs, busy, err, setErr, join, judgeLogin, upload, review }
+  return { screen, me, judge: judgeId !== null, items, subs, busy, err, setErr, join, leave, judgeLogin, upload, removePhoto, review }
 }

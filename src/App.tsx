@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
 import { useHunt } from './use-hunt'
 import { photoUrl } from './supabase'
 import { STATUS, countsForScore } from './types'
@@ -6,14 +6,6 @@ import type { Item, PlayerWithTeam, SubmissionStatus, SubmissionWithRefs } from 
 import './style.css'
 
 type Tab = 'hunt' | 'gallery' | 'scores'
-
-function pickPhoto(onFile: (f: File) => void) {
-  const input = document.createElement('input')
-  input.type = 'file'
-  input.accept = 'image/*'
-  input.onchange = () => { const f = input.files?.[0]; if (f) onFile(f) }
-  input.click()
-}
 
 function JoinScreen({ err, onJoin, onJudge }: { err: string; onJoin: (name: string, code: string) => void; onJudge: () => void }) {
   const [pending, setPending] = useState(false)
@@ -57,8 +49,13 @@ function JudgeScreen({ err, onLogin, onBack }: { err: string; onLogin: (p: strin
   )
 }
 
-function HuntTab({ items, subs, me, busy, onPick }: {
-  items: Item[]; subs: SubmissionWithRefs[]; me: PlayerWithTeam; busy: Record<string, boolean>; onPick: (i: Item) => void
+function HuntTab({ items, subs, me, busy, onFile, onDelete }: {
+  items: Item[]
+  subs: SubmissionWithRefs[]
+  me: PlayerWithTeam
+  busy: Record<string, boolean>
+  onFile: (i: Item, file: File) => void
+  onDelete: (s: SubmissionWithRefs) => void
 }) {
   const mine = new Map(subs.filter(s => s.fk_team_id === me.fk_team_id).map(s => [s.fk_item_id, s]))
   const found = items.filter(i => { const s = mine.get(i.item_id); return !!s && countsForScore(s) })
@@ -79,10 +76,28 @@ function HuntTab({ items, subs, me, busy, onPick }: {
               </div>
               {s?.submission_status === STATUS.rejected && <div className="bad">A judge rejected this photo. Try again.</div>}
             </div>
-            {s?.photo_path && <img className="thumb" src={photoUrl(s.photo_path)} alt="" />}
-            <button className={s ? 'alt sm' : ''} disabled={!!busy[i.item_id]} onClick={() => onPick(i)}>
+            {s?.photo_path && (
+              <div className="thumb-wrap">
+                <img className="thumb" src={photoUrl(s.photo_path)} alt="" />
+                <button type="button" className="del" aria-label={`Delete photo for ${i.item_name}`} disabled={!!busy[i.item_id]} onClick={() => onDelete(s)}>
+                  <span aria-hidden="true">×</span>
+                </button>
+              </div>
+            )}
+            <label className={'file' + (s ? ' alt sm' : '') + (busy[i.item_id] ? ' is-busy' : '')}>
               {busy[i.item_id] ? 'Uploading…' : s ? 'Replace' : 'Add photo'}
-            </button>
+              <input
+                type="file"
+                accept="image/*"
+                aria-label={s ? `Replace photo for ${i.item_name}` : `Add photo for ${i.item_name}`}
+                disabled={!!busy[i.item_id]}
+                onChange={e => {
+                  const file = e.currentTarget.files?.[0]
+                  e.currentTarget.value = ''
+                  if (file) onFile(i, file)
+                }}
+              />
+            </label>
           </div>
         )
       })}
@@ -90,8 +105,14 @@ function HuntTab({ items, subs, me, busy, onPick }: {
   )
 }
 
-function GalleryTab({ items, subs, judge, onReview }: {
-  items: Item[]; subs: SubmissionWithRefs[]; judge: boolean; onReview: (s: SubmissionWithRefs, status: SubmissionStatus) => void
+function GalleryTab({ items, subs, me, judge, busy, onReview, onDelete }: {
+  items: Item[]
+  subs: SubmissionWithRefs[]
+  me: PlayerWithTeam | null
+  judge: boolean
+  busy: Record<string, boolean>
+  onReview: (s: SubmissionWithRefs, status: SubmissionStatus) => void
+  onDelete: (s: SubmissionWithRefs) => void
 }) {
   const shown = subs.filter(s => s.photo_path)
   if (!shown.length) return <p className="msg">No photos yet. The first one sets the pace.</p>
@@ -102,7 +123,14 @@ function GalleryTab({ items, subs, judge, onReview }: {
         const rejected = s.submission_status === STATUS.rejected
         return (
           <div key={s.submission_id} className={'shot' + (rejected ? ' rej' : '')}>
-            <img src={photoUrl(s.photo_path!)} alt={item?.item_name ?? 'Photo'} loading="lazy" />
+            <div className="shot-photo">
+              <img src={photoUrl(s.photo_path!)} alt={item?.item_name ?? 'Photo'} loading="lazy" />
+              {me && s.fk_team_id === me.fk_team_id && (
+                <button type="button" className="del" aria-label={`Delete photo for ${item?.item_name ?? 'this item'}`} disabled={!!busy[s.fk_item_id]} onClick={() => onDelete(s)}>
+                  <span aria-hidden="true">×</span>
+                </button>
+              )}
+            </div>
             <div className="m">
               <div>
                 <div className="name">{item?.item_name ?? 'Item'}</div>
@@ -127,6 +155,14 @@ function GalleryTab({ items, subs, judge, onReview }: {
       })}
     </>
   )
+}
+
+function useDismissToast(toast: string, setToast: (value: string) => void) {
+  useEffect(() => {
+    if (!toast) return
+    const t = window.setTimeout(() => setToast(''), 3500)
+    return () => window.clearTimeout(t)
+  }, [toast, setToast])
 }
 
 function ScoresTab({ items, subs }: { items: Item[]; subs: SubmissionWithRefs[] }) {
@@ -155,26 +191,29 @@ function ScoresTab({ items, subs }: { items: Item[]; subs: SubmissionWithRefs[] 
   )
 }
 
-export default function App() {
+function App(): ReactNode {
   const h = useHunt()
   const [tab, setTab] = useState<Tab>('hunt')
   const [judgeForm, setJudgeForm] = useState(false)
   const [toast, setToast] = useState('')
 
-  useEffect(() => {
-    if (!toast) return
-    const t = window.setTimeout(() => setToast(''), 3500)
-    return () => window.clearTimeout(t)
-  }, [toast])
+  useDismissToast(toast, setToast)
 
   const me = h.me?.fk_team_id ? h.me : null
   const activeTab: Tab = !me && tab === 'hunt' ? 'gallery' : tab
 
-  const onPick = (item: Item) =>
-    pickPhoto(async file => {
-      const e = await h.upload(item, file)
+  const onFile = (item: Item, file: File) => {
+    void h.upload(item, file).then(e => {
       setToast(e ? 'Upload failed: ' + e : `Photo sent for “${item.item_name}”`)
     })
+  }
+
+  const onDelete = (s: SubmissionWithRefs) => {
+    const item = h.items.find(i => i.item_id === s.fk_item_id)
+    void h.removePhoto(s).then(e => {
+      setToast(e ?? `Photo removed${item ? ` for “${item.item_name}”` : ''}`)
+    })
+  }
 
   const onReview = async (s: SubmissionWithRefs, status: SubmissionStatus) => {
     const e = await h.review(s, status)
@@ -195,11 +234,25 @@ export default function App() {
   return (
     <>
       <header>
-        <h1>Scavenger Hunt</h1>
-        <p>
-          {me ? `${me.player_name} · Team ${me.teams?.team_name ?? ''}` : 'Judge view'}
-          {me && h.judge ? ' · Judge' : ''}
-        </p>
+        <div>
+          <h1>Scavenger Hunt</h1>
+          <p>
+            {me ? `${me.player_name} · Team ${me.teams?.team_name ?? ''}` : 'Judge view'}
+            {me && h.judge ? ' · Judge' : ''}
+          </p>
+        </div>
+        <button
+          type="button"
+          className="header-x"
+          aria-label="Leave this team"
+          onClick={() => {
+            setJudgeForm(false)
+            setTab('hunt')
+            void h.leave().then(e => { if (e) setToast(e) })
+          }}
+        >
+          <span aria-hidden="true">×</span>
+        </button>
       </header>
       <nav>
         {tabs.map(([k, label]) => (
@@ -207,11 +260,13 @@ export default function App() {
         ))}
       </nav>
       <main>
-        {activeTab === 'hunt' && me && <HuntTab items={h.items} subs={h.subs} me={me} busy={h.busy} onPick={onPick} />}
-        {activeTab === 'gallery' && <GalleryTab items={h.items} subs={h.subs} judge={h.judge} onReview={onReview} />}
+        {activeTab === 'hunt' && me && <HuntTab items={h.items} subs={h.subs} me={me} busy={h.busy} onFile={onFile} onDelete={onDelete} />}
+        {activeTab === 'gallery' && <GalleryTab items={h.items} subs={h.subs} me={me} judge={h.judge} busy={h.busy} onReview={onReview} onDelete={onDelete} />}
         {activeTab === 'scores' && <ScoresTab items={h.items} subs={h.subs} />}
       </main>
       {toast && <div id="toast">{toast}</div>}
     </>
   )
 }
+
+export default App
