@@ -1,0 +1,207 @@
+import { useEffect, useMemo, useState } from 'react'
+import { useHunt } from './use-hunt'
+import { photoUrl } from './supabase'
+import { STATUS, countsForScore } from './types'
+import type { Item, PlayerWithTeam, SubmissionStatus, SubmissionWithRefs } from './types'
+import './style.css'
+
+type Tab = 'hunt' | 'gallery' | 'scores'
+
+function pickPhoto(onFile: (f: File) => void) {
+  const input = document.createElement('input')
+  input.type = 'file'
+  input.accept = 'image/*'
+  input.onchange = () => { const f = input.files?.[0]; if (f) onFile(f) }
+  input.click()
+}
+
+function JoinScreen({ err, onJoin, onJudge }: { err: string; onJoin: (name: string, code: string) => void; onJudge: () => void }) {
+  const [name, setName] = useState('')
+  const [code, setCode] = useState('')
+  return (
+    <div className="box">
+      <h2>Join the hunt</h2>
+      <p className="note">Enter your name and the team code your host gave you.</p>
+      <label htmlFor="name">Your name</label>
+      <input id="name" maxLength={40} autoComplete="off" value={name} onChange={e => setName(e.target.value)} />
+      <label htmlFor="code">Team code</label>
+      <input id="code" autoComplete="off" value={code} onChange={e => setCode(e.target.value)} />
+      <div className="err">{err}</div>
+      <button onClick={() => onJoin(name, code.trim())}>Start hunting</button>
+      <div><button className="link" onClick={onJudge}>I’m a judge</button></div>
+    </div>
+  )
+}
+
+function JudgeScreen({ err, onLogin, onBack }: { err: string; onLogin: (p: string) => void; onBack: () => void }) {
+  const [pin, setPin] = useState('')
+  return (
+    <div className="box">
+      <h2>Judge sign-in</h2>
+      <label htmlFor="pin">Judge PIN</label>
+      <input id="pin" type="password" autoComplete="off" value={pin} onChange={e => setPin(e.target.value)} />
+      <div className="err">{err}</div>
+      <button onClick={() => onLogin(pin.trim())}>Sign in</button>
+      <div><button className="link" onClick={onBack}>Back</button></div>
+    </div>
+  )
+}
+
+function HuntTab({ items, subs, me, busy, onPick }: {
+  items: Item[]; subs: SubmissionWithRefs[]; me: PlayerWithTeam; busy: Record<string, boolean>; onPick: (i: Item) => void
+}) {
+  const mine = new Map(subs.filter(s => s.fk_team_id === me.fk_team_id).map(s => [s.fk_item_id, s]))
+  const found = items.filter(i => { const s = mine.get(i.item_id); return !!s && countsForScore(s) })
+  const total = found.reduce((a, i) => a + i.item_points, 0)
+  return (
+    <>
+      <p className="note">{found.length} of {items.length} found · {total} points</p>
+      {items.map(i => {
+        const s = mine.get(i.item_id)
+        const ok = !!s && countsForScore(s)
+        return (
+          <div key={i.item_id} className={'item' + (ok ? ' done' : '')}>
+            <div className="badge">{ok ? '✓' : i.item_points}</div>
+            <div className="t">
+              <div className="name">{i.item_name}</div>
+              <div className="note">
+                {i.item_points} points{s?.submission_status === STATUS.approved ? ' · Approved' : ''}
+              </div>
+              {s?.submission_status === STATUS.rejected && <div className="bad">A judge rejected this photo. Try again.</div>}
+            </div>
+            {s?.photo_path && <img className="thumb" src={photoUrl(s.photo_path)} alt="" />}
+            <button className={s ? 'alt sm' : ''} disabled={!!busy[i.item_id]} onClick={() => onPick(i)}>
+              {busy[i.item_id] ? 'Uploading…' : s ? 'Replace' : 'Add photo'}
+            </button>
+          </div>
+        )
+      })}
+    </>
+  )
+}
+
+function GalleryTab({ items, subs, judge, onReview }: {
+  items: Item[]; subs: SubmissionWithRefs[]; judge: boolean; onReview: (s: SubmissionWithRefs, status: SubmissionStatus) => void
+}) {
+  const shown = subs.filter(s => s.photo_path)
+  if (!shown.length) return <p className="msg">No photos yet. The first one sets the pace.</p>
+  return (
+    <>
+      {shown.map(s => {
+        const item = items.find(i => i.item_id === s.fk_item_id)
+        const rejected = s.submission_status === STATUS.rejected
+        return (
+          <div key={s.submission_id} className={'shot' + (rejected ? ' rej' : '')}>
+            <img src={photoUrl(s.photo_path!)} alt={item?.item_name ?? 'Photo'} loading="lazy" />
+            <div className="m">
+              <div>
+                <div className="name">{item?.item_name ?? 'Item'}</div>
+                <div className="note">
+                  {s.teams?.team_name ?? 'Team'}, {item?.item_points ?? 0} points
+                  {s.players?.player_name ? ` · by ${s.players.player_name}` : ''}
+                </div>
+                {rejected && <div className="bad">Rejected</div>}
+                {s.submission_status === STATUS.approved && <div className="note">Approved</div>}
+              </div>
+              {judge && (
+                <div>
+                  {s.submission_status !== STATUS.approved && (
+                    <button className="alt sm" onClick={() => onReview(s, STATUS.approved)}>Approve</button>
+                  )}{' '}
+                  {!rejected && <button className="alt sm" onClick={() => onReview(s, STATUS.rejected)}>Reject</button>}
+                </div>
+              )}
+            </div>
+          </div>
+        )
+      })}
+    </>
+  )
+}
+
+function ScoresTab({ items, subs }: { items: Item[]; subs: SubmissionWithRefs[] }) {
+  const rows = useMemo(() => {
+    const t = new Map<string, { name: string; pts: number; n: number }>()
+    for (const s of subs) {
+      const item = items.find(i => i.item_id === s.fk_item_id)
+      if (!item) continue
+      const r = t.get(s.fk_team_id) ?? { name: s.teams?.team_name ?? 'Team', pts: 0, n: 0 }
+      if (countsForScore(s)) { r.pts += item.item_points; r.n++ }
+      t.set(s.fk_team_id, r)
+    }
+    return [...t.entries()].map(([id, r]) => ({ id, ...r })).sort((a, b) => b.pts - a.pts)
+  }, [items, subs])
+  if (!rows.length) return <p className="msg">No scores yet.</p>
+  return (
+    <>
+      {rows.map((r, k) => (
+        <div key={r.id} className="row">
+          <div className="rank">{k + 1}</div>
+          <div className="t"><div className="name">{r.name}</div><div className="note">{r.n} items</div></div>
+          <div className="pts">{r.pts}</div>
+        </div>
+      ))}
+    </>
+  )
+}
+
+export default function App() {
+  const h = useHunt()
+  const [tab, setTab] = useState<Tab>('hunt')
+  const [judgeForm, setJudgeForm] = useState(false)
+  const [toast, setToast] = useState('')
+
+  useEffect(() => {
+    if (!toast) return
+    const t = window.setTimeout(() => setToast(''), 3500)
+    return () => window.clearTimeout(t)
+  }, [toast])
+
+  const me = h.me?.fk_team_id ? h.me : null
+  const activeTab: Tab = !me && tab === 'hunt' ? 'gallery' : tab
+
+  const onPick = (item: Item) =>
+    pickPhoto(async file => {
+      const e = await h.upload(item, file)
+      setToast(e ? 'Upload failed: ' + e : `Photo sent for “${item.item_name}”`)
+    })
+
+  const onReview = async (s: SubmissionWithRefs, status: SubmissionStatus) => {
+    const e = await h.review(s, status)
+    if (e) setToast(e)
+  }
+
+  if (h.screen === 'loading') return <p className="msg">Loading…</p>
+  if (h.screen === 'error') return <p className="msg">Couldn’t start the app: {h.err}</p>
+  if (h.screen === 'join') {
+    const switchForm = (v: boolean) => { h.setErr(''); setJudgeForm(v) }
+    return judgeForm
+      ? <JudgeScreen err={h.err} onLogin={h.judgeLogin} onBack={() => switchForm(false)} />
+      : <JoinScreen err={h.err} onJoin={h.join} onJudge={() => switchForm(true)} />
+  }
+
+  const tabs: [Tab, string][] = [...(me ? [['hunt', 'Hunt'] as [Tab, string]] : []), ['gallery', 'Gallery'], ['scores', 'Scores']]
+
+  return (
+    <>
+      <header>
+        <h1>Scavenger Hunt</h1>
+        <p>
+          {me ? `${me.player_name} · Team ${me.teams?.team_name ?? ''}` : 'Judge view'}
+          {me && h.judge ? ' · Judge' : ''}
+        </p>
+      </header>
+      <nav>
+        {tabs.map(([k, label]) => (
+          <button key={k} className={activeTab === k ? 'on' : ''} onClick={() => setTab(k)}>{label}</button>
+        ))}
+      </nav>
+      <main>
+        {activeTab === 'hunt' && me && <HuntTab items={h.items} subs={h.subs} me={me} busy={h.busy} onPick={onPick} />}
+        {activeTab === 'gallery' && <GalleryTab items={h.items} subs={h.subs} judge={h.judge} onReview={onReview} />}
+        {activeTab === 'scores' && <ScoresTab items={h.items} subs={h.subs} />}
+      </main>
+      {toast && <div id="toast">{toast}</div>}
+    </>
+  )
+}
