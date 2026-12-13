@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { sb } from './supabase'
 import { STATUS } from './types'
-import type { Item, PlayerWithTeam, Screen, SubmissionStatus, SubmissionWithRefs } from './types'
+import type { Item, Player, PlayerWithTeam, Screen, SubmissionStatus, SubmissionWithRefs, TeamRef } from './types'
 
 const errMsg = (e: unknown) =>
   typeof e === 'object' && e !== null && 'message' in e ? String((e as { message: unknown }).message) : 'Please try again'
@@ -39,17 +39,40 @@ export function useHunt() {
   }, [])
 
   const loadMe = useCallback(async () => {
+    const { data: { session } } = await sb.auth.getSession()
+    const uid = session?.user.id
+    if (!uid) {
+      setMe(null)
+      setJudgeId(null)
+      setErr('Sign-in did not finish. Refresh and try again.')
+      setScreen('join')
+      return { player: null as PlayerWithTeam | null, judgeId: null as string | null, error: 'Sign-in did not finish. Refresh and try again.' }
+    }
     const [p, j] = await Promise.all([
-      sb.from('players').select('player_id, player_name, fk_team_id, teams(team_id, team_name)').maybeSingle(),
-      sb.from('judges').select('judge_id').maybeSingle(),
+      sb.from('players').select('player_id, player_name, fk_team_id').eq('player_id', uid).maybeSingle(),
+      sb.from('judges').select('judge_id').eq('judge_id', uid).maybeSingle(),
     ])
-    const player = (p.data ?? null) as unknown as PlayerWithTeam | null
+    if (p.error) {
+      setMe(null)
+      setJudgeId(null)
+      setErr(p.error.message)
+      setScreen('join')
+      return { player: null as PlayerWithTeam | null, judgeId: null as string | null, error: p.error.message }
+    }
+    const row = (p.data ?? null) as Player | null
+    let teams: TeamRef | null = null
+    if (row?.fk_team_id) {
+      const team = await sb.from('teams').select('team_id, team_name').eq('team_id', row.fk_team_id).maybeSingle()
+      if (!team.error && team.data) teams = team.data as TeamRef
+    }
+    const player = row ? { ...row, teams } : null
     const jid = (j.data as { judge_id: string } | null)?.judge_id ?? null
     setMe(player)
     setJudgeId(jid)
     const inGame = !!player?.fk_team_id || !!jid
     if (inGame) await loadSubs()
     setScreen(inGame ? 'app' : 'join')
+    return { player, judgeId: jid, error: null as string | null }
   }, [loadSubs])
 
   // Start once: anonymous sign-in, then load items and who I am
@@ -84,10 +107,20 @@ export function useHunt() {
   }, [screen, loadSubs])
 
   const join = async (playerName: string, teamCode: string) => {
-    const { error } = await sb.rpc('join_team', { p_player_name: playerName, p_code: teamCode })
+    const name = playerName.trim()
+    const code = teamCode.trim()
+    if (!name || !code) return setErr('Enter your name and team code.')
+    const { data: { session } } = await sb.auth.getSession()
+    if (!session) {
+      const { error } = await sb.auth.signInAnonymously()
+      if (error) return setErr(error.message)
+    }
+    const { error } = await sb.rpc('join_team', { p_player_name: name, p_code: code })
     if (error) return setErr(error.message)
     setErr('')
-    await loadMe()
+    const meNow = await loadMe()
+    if (meNow.error || meNow.player?.fk_team_id || meNow.judgeId) return
+    setErr('The team code was accepted, but your team did not load. Try again.')
   }
 
   const judgeLogin = async (pin: string) => {

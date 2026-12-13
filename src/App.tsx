@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import { useHunt } from './use-hunt'
 import { photoUrl } from './supabase'
 import { STATUS, countsForScore } from './types'
@@ -16,20 +16,30 @@ function pickPhoto(onFile: (f: File) => void) {
 }
 
 function JoinScreen({ err, onJoin, onJudge }: { err: string; onJoin: (name: string, code: string) => void; onJudge: () => void }) {
-  const [name, setName] = useState('')
-  const [code, setCode] = useState('')
+  const [pending, setPending] = useState(false)
+  const submit = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault()
+    if (pending) return
+    const data = new FormData(e.currentTarget)
+    setPending(true)
+    try {
+      await onJoin(String(data.get('name') ?? ''), String(data.get('code') ?? ''))
+    } finally {
+      setPending(false)
+    }
+  }
   return (
-    <div className="box">
+    <form className="box" onSubmit={submit}>
       <h2>Join the hunt</h2>
       <p className="note">Enter your name and the team code your host gave you.</p>
       <label htmlFor="name">Your name</label>
-      <input id="name" maxLength={40} autoComplete="off" value={name} onChange={e => setName(e.target.value)} />
+      <input id="name" name="name" maxLength={40} autoComplete="name" />
       <label htmlFor="code">Team code</label>
-      <input id="code" autoComplete="off" value={code} onChange={e => setCode(e.target.value)} />
+      <input id="code" name="code" autoComplete="off" />
       <div className="err">{err}</div>
-      <button onClick={() => onJoin(name, code.trim())}>Start hunting</button>
-      <div><button className="link" onClick={onJudge}>I’m a judge</button></div>
-    </div>
+      <button type="submit" disabled={pending}>{pending ? 'Joining…' : 'Start hunting'}</button>
+      <div><button type="button" className="link" onClick={onJudge}>I’m a judge</button></div>
+    </form>
   )
 }
 
