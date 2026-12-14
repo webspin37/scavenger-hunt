@@ -26,7 +26,7 @@ export function useHunt() {
   const [judgeId, setJudgeId] = useState<string | null>(null)
   const [items, setItems] = useState<Item[]>([])
   const [subs, setSubs] = useState<SubmissionWithRefs[]>([])
-  const [busy, setBusy] = useState<Record<string, boolean>>({})
+  const [busy, setBusy] = useState<Record<string, 'upload' | 'delete'>>({})
   const [err, setErr] = useState('')
   const started = useRef(false)
 
@@ -131,13 +131,21 @@ export function useHunt() {
     setJudgeId(null)
     setSubs([])
     setErr('')
+    const { error: signInError } = await sb.auth.signInAnonymously()
     setScreen('join')
-    return null
+    return signInError?.message ?? null
   }
 
   const judgeLogin = async (pin: string) => {
+    if (!pin) return setErr('Enter the judge PIN.')
+    const { data: { session } } = await sb.auth.getSession()
+    if (!session) {
+      const { error } = await sb.auth.signInAnonymously()
+      if (error) return setErr(error.message)
+    }
     const { data, error } = await sb.rpc('judge_login', { p_pin: pin })
-    if (error || !data) return setErr('Wrong judge PIN')
+    if (error) return setErr(error.message)
+    if (!data) return setErr('Wrong judge PIN')
     setErr('')
     await loadMe()
   }
@@ -146,7 +154,7 @@ export function useHunt() {
   const upload = async (item: Item, file: File): Promise<string | null> => {
     const teamId = me?.fk_team_id
     if (!me || !teamId) return 'Join a team first'
-    setBusy(b => ({ ...b, [item.item_id]: true }))
+    setBusy(b => ({ ...b, [item.item_id]: 'upload' }))
     try {
       const blob = await shrink(file)
       if (!blob) throw new Error('That file isn’t a photo this phone can read')
@@ -172,7 +180,7 @@ export function useHunt() {
     } catch (e) {
       return errMsg(e)
     } finally {
-      setBusy(b => ({ ...b, [item.item_id]: false }))
+      setBusy(b => { const next = { ...b }; delete next[item.item_id]; return next })
     }
   }
 
@@ -181,7 +189,7 @@ export function useHunt() {
     const teamId = me?.fk_team_id
     if (!me || !teamId) return 'Join a team first'
     if (s.fk_team_id !== teamId) return 'That photo belongs to another team'
-    setBusy(b => ({ ...b, [s.fk_item_id]: true }))
+    setBusy(b => ({ ...b, [s.fk_item_id]: 'delete' }))
     try {
       const { data, error } = await sb.from('submissions').delete().eq('submission_id', s.submission_id).select('submission_id')
       if (error) throw error
@@ -192,7 +200,7 @@ export function useHunt() {
     } catch (e) {
       return errMsg(e)
     } finally {
-      setBusy(b => ({ ...b, [s.fk_item_id]: false }))
+      setBusy(b => { const next = { ...b }; delete next[s.fk_item_id]; return next })
     }
   }
 

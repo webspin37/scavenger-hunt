@@ -53,7 +53,7 @@ function HuntTab({ items, subs, me, busy, onFile, onDelete }: {
   items: Item[]
   subs: SubmissionWithRefs[]
   me: PlayerWithTeam
-  busy: Record<string, boolean>
+  busy: Record<string, 'upload' | 'delete'>
   onFile: (i: Item, file: File) => void
   onDelete: (s: SubmissionWithRefs) => void
 }) {
@@ -66,13 +66,18 @@ function HuntTab({ items, subs, me, busy, onFile, onDelete }: {
       {items.map(i => {
         const s = mine.get(i.item_id)
         const ok = !!s && countsForScore(s)
+        const uploadedBy = s?.photo_path
+          ? s.players?.player_name || (s.fk_player_id === me.player_id ? me.player_name : '')
+          : ''
         return (
           <div key={i.item_id} className={'item' + (ok ? ' done' : '')}>
             <div className="badge">{ok ? '✓' : i.item_points}</div>
             <div className="t">
               <div className="name">{i.item_name}</div>
               <div className="note">
-                {i.item_points} points{s?.submission_status === STATUS.approved ? ' · Approved' : ''}
+                {i.item_points} points
+                {uploadedBy ? ` · by ${uploadedBy}` : ''}
+                {s?.submission_status === STATUS.approved ? ' · Approved' : ''}
               </div>
               {s?.submission_status === STATUS.rejected && <div className="bad">A judge rejected this photo. Try again.</div>}
             </div>
@@ -85,7 +90,7 @@ function HuntTab({ items, subs, me, busy, onFile, onDelete }: {
               </div>
             )}
             <label className={'file' + (s ? ' alt sm' : '') + (busy[i.item_id] ? ' is-busy' : '')}>
-              {busy[i.item_id] ? 'Uploading…' : s ? 'Replace' : 'Add photo'}
+              {busy[i.item_id] === 'delete' ? 'Deleting…' : busy[i.item_id] ? 'Uploading…' : s ? 'Replace' : 'Add photo'}
               <input
                 type="file"
                 accept="image/*"
@@ -110,7 +115,7 @@ function GalleryTab({ items, subs, me, judge, busy, onReview, onDelete }: {
   subs: SubmissionWithRefs[]
   me: PlayerWithTeam | null
   judge: boolean
-  busy: Record<string, boolean>
+  busy: Record<string, 'upload' | 'delete'>
   onReview: (s: SubmissionWithRefs, status: SubmissionStatus) => void
   onDelete: (s: SubmissionWithRefs) => void
 }) {
@@ -196,11 +201,20 @@ function App(): ReactNode {
   const [tab, setTab] = useState<Tab>('hunt')
   const [judgeForm, setJudgeForm] = useState(false)
   const [toast, setToast] = useState('')
+  const [pendingDelete, setPendingDelete] = useState<SubmissionWithRefs | null>(null)
 
   useDismissToast(toast, setToast)
 
+  useEffect(() => {
+    if (!pendingDelete) return
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setPendingDelete(null) }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [pendingDelete])
+
   const me = h.me?.fk_team_id ? h.me : null
   const activeTab: Tab = !me && tab === 'hunt' ? 'gallery' : tab
+  const pendingName = pendingDelete ? h.items.find(i => i.item_id === pendingDelete.fk_item_id)?.item_name : ''
 
   const onFile = (item: Item, file: File) => {
     void h.upload(item, file).then(e => {
@@ -208,7 +222,12 @@ function App(): ReactNode {
     })
   }
 
-  const onDelete = (s: SubmissionWithRefs) => {
+  const onDelete = (s: SubmissionWithRefs) => setPendingDelete(s)
+
+  const confirmDelete = () => {
+    const s = pendingDelete
+    if (!s) return
+    setPendingDelete(null)
     const item = h.items.find(i => i.item_id === s.fk_item_id)
     void h.removePhoto(s).then(e => {
       setToast(e ?? `Photo removed${item ? ` for “${item.item_name}”` : ''}`)
@@ -265,6 +284,27 @@ function App(): ReactNode {
         {activeTab === 'scores' && <ScoresTab items={h.items} subs={h.subs} />}
       </main>
       {toast && <div id="toast">{toast}</div>}
+      {pendingDelete && (
+        <div className="confirm" role="presentation" onClick={() => setPendingDelete(null)}>
+          <div
+            className="confirm-card"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="confirm-title"
+            onClick={e => e.stopPropagation()}
+          >
+            <h2 id="confirm-title">Delete this photo?</h2>
+            <p>
+              {pendingName ? `This removes the photo for ${pendingName}.` : 'This removes the photo.'}
+              {' '}You can add another one later.
+            </p>
+            <div className="confirm-actions">
+              <button type="button" className="alt" onClick={() => setPendingDelete(null)}>Cancel</button>
+              <button type="button" className="danger" onClick={confirmDelete}>Delete</button>
+            </div>
+          </div>
+        </div>
+      )}
     </>
   )
 }

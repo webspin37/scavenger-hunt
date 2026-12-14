@@ -57,3 +57,9 @@ button.del:disabled{opacity:0;pointer-events:none}
 .row .t{flex:1}.pts{font:800 22px Rockwell,Georgia,serif}
 .msg{text-align:center;color:var(--mute);padding:30px 0}
 #toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(18px + env(safe-area-inset-bottom,0px));background:var(--ink);color:var(--chalk);padding:11px 18px;border-radius:99px;font-size:14px;max-width:90%;z-index:9}
+.confirm{position:fixed;inset:0;z-index:20;display:grid;place-items:center;padding:18px;background:rgb(20 32 26 / 55%)}
+.confirm-card{width:min(100%,380px);background:var(--card);color:var(--ink);border-radius:12px;padding:18px 18px 16px}
+.confirm-card h2{margin:0 0 6px;font-size:22px}
+.confirm-card p{margin:0 0 16px}
+.confirm-actions{display:flex;justify-content:flex-end;gap:8px}
+button.danger{background:var(--rust)}
