@@ -1,11 +1,9 @@
-// Types mirror the Supabase tables (column names are the real snake_case names).
-// Optional shortcut: `npx supabase gen types typescript --project-id <id> > src/database.types.ts`
-// generates these automatically from the live database.
+import type { Enums, Tables } from './database.types'
 
 export type Screen = 'loading' | 'error' | 'join' | 'app'
 
 /** Values of the "Item Status" enum. */
-export type SubmissionStatus = 'Not Started' | 'Submitted' | 'Approved' | 'Rejected'
+export type SubmissionStatus = Enums<'Item Status'>
 export const STATUS = {
   notStarted: 'Not Started',
   submitted: 'Submitted',
@@ -17,44 +15,11 @@ export const STATUS = {
 export const countsForScore = (s: Pick<Submission, 'submission_status'>) =>
   s.submission_status === STATUS.submitted || s.submission_status === STATUS.approved
 
-// ---- Table rows ------------------------------------------------------------
-
-export type Team = {
-  team_id: string            // PK
-  team_name: string
-  created_at: string
-  team_join_code: string     // never sent to players (column access is revoked); organizers see it in the dashboard
-}
-
-export type Player = {
-  player_id: string          // PK, equals the anonymous auth user id
-  player_name: string
-  fk_team_id: string | null  // -> teams.team_id
-}
-
-export type Judge = {
-  judge_id: string           // PK, equals the anonymous auth user id
-  judge_name: string | null
-}
-
-export type Item = {
-  item_id: string            // PK
-  item_name: string
-  item_points: number
-  sort_by: number
-}
-
-export type Submission = {
-  submission_id: string          // PK
-  fk_item_id: string             // -> items.item_id
-  fk_team_id: string             // -> teams.team_id
-  fk_player_id: string           // -> players.player_id (who uploaded it)
-  fk_last_judge_id: string | null // -> judges.judge_id (last judge to review it)
-  photo_path: string | null
-  submission_status: SubmissionStatus
-  created_at: string
-  last_modified: string | null
-}
+// Table rows come from the generated database types.
+export type Team = Tables<'teams'>
+export type Player = Tables<'players'>
+export type Item = Tables<'items'>
+export type Submission = Tables<'submissions'>
 
 // ---- Shapes returned by the app's queries (with related rows embedded) -------
 
