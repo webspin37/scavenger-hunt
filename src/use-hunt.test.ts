@@ -1,8 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { STATUS } from './types'
 import {
+  CONFLICT_APPROVED,
+  CONFLICT_CHANGED,
+  CONFLICT_DELETED,
+  CONFLICT_REJECTED,
+  CONFLICT_REPLACED,
+  CONNECTION_UNSURE,
+  JUDGES_ONLY,
   MAX_PHOTO_BYTES,
+  PERMISSION_ERR,
+  claimAction,
+  createLoadGate,
   deleteTeamPhoto,
   photoSizeError,
+  reviewSubmission,
   saveTeamPhoto,
   shrink,
   withItemBusy,
@@ -135,7 +147,7 @@ function photoInput(over: Partial<Parameters<typeof saveTeamPhoto>[0]> = {}) {
     },
     saveRow: async (row) => {
       calls.push('save')
-      return over.saveRow ? over.saveRow(row) : { error: null }
+      return over.saveRow ? over.saveRow(row) : { error: null, previousPath: 'team-1/old.jpg' }
     },
     removeFile: async (path) => {
       calls.push(`remove:${path}`)
@@ -173,13 +185,14 @@ describe('saveTeamPhoto', () => {
 
   it('does not delete the previous file when the database update fails', async () => {
     const { input, calls, notices } = photoInput({
-      saveRow: async () => ({ error: { message: 'duplicate key' } }),
+      saveRow: async () => ({ error: { code: '23505', message: 'duplicate key' } }),
     })
     expect(await saveTeamPhoto(input)).toBe(UPLOAD_ERR)
     expect(calls[0]).toBe('lookup')
     expect(calls[1]).toMatch(/^upload:team-1\/item-1-/)
     expect(calls[2]).toBe('save')
-    expect(calls[3]).toMatch(/^remove:team-1\/item-1-/)
+    expect(calls[3]).toBe('lookup')
+    expect(calls[4]).toMatch(/^remove:team-1\/item-1-/)
     expect(calls.some((c) => c === 'remove:team-1/old.jpg')).toBe(false)
     expect(notices).toEqual([])
   })
@@ -250,6 +263,10 @@ describe('deleteTeamPhoto', () => {
         calls.push('delete-row')
         return over.deleteRow ? over.deleteRow() : { error: null, deleted: true }
       },
+      readCurrent: async () => {
+        calls.push('read')
+        return over.readCurrent ? over.readCurrent() : { error: null, row: null }
+      },
       removeFile: async (path) => {
         calls.push(`remove:${path}`)
         return over.removeFile ? over.removeFile(path) : { error: null }
@@ -262,18 +279,19 @@ describe('deleteTeamPhoto', () => {
 
   it('returns a friendly message when the database returns an error', async () => {
     const { input, calls } = deletion({
-      deleteRow: async () => ({ error: { message: 'row level security' }, deleted: false }),
+      deleteRow: async () => ({ error: { code: '23503', message: 'foreign key' }, deleted: false }),
     })
     expect(await deleteTeamPhoto(input)).toBe(DELETE_ERR)
     expect(calls).toEqual(['delete-row'])
   })
 
-  it('returns a friendly message when the delete throws', async () => {
+  it('keeps the file when a thrown delete cannot be checked', async () => {
     const { input, calls } = deletion({
       deleteRow: async () => { throw new Error('socket hang up') },
+      readCurrent: async () => { throw new Error('still offline') },
     })
-    expect(await deleteTeamPhoto(input)).toBe(DELETE_ERR)
-    expect(calls).toEqual(['delete-row'])
+    expect(await deleteTeamPhoto(input)).toBe(CONNECTION_UNSURE)
+    expect(calls).toEqual(['delete-row', 'read'])
   })
 
   it('reports the row removed when storage cleanup fails', async () => {
@@ -293,11 +311,237 @@ describe('deleteTeamPhoto', () => {
     expect(await deleteTeamPhoto(input)).toBe(STORED_FILE_ERR)
   })
 
-  it('does not touch storage when the row was not deleted', async () => {
+  it('says the photo was already deleted when the row is gone', async () => {
     const { input, calls } = deletion({
       deleteRow: async () => ({ error: null, deleted: false }),
+      readCurrent: async () => ({ error: null, row: null }),
     })
-    expect(await deleteTeamPhoto(input)).toBe(DELETE_ERR)
-    expect(calls).toEqual(['delete-row'])
+    expect(await deleteTeamPhoto(input)).toBe(CONFLICT_DELETED)
+    expect(calls).toEqual(['delete-row', 'read', 'refresh'])
+  })
+
+  it('leaves a replacement in place when a stale delete matches nothing', async () => {
+    const { input, calls } = deletion({
+      deleteRow: async () => ({ error: null, deleted: false }),
+      readCurrent: async () => ({ error: null, row: { photo_path: 'team-1/new.jpg' } }),
+    })
+    expect(await deleteTeamPhoto(input)).toBe(CONFLICT_REPLACED)
+    expect(calls).toEqual(['delete-row', 'read', 'refresh'])
+  })
+})
+
+describe('concurrent photo saves', () => {
+  beforeEach(() => {
+    vi.stubGlobal('createImageBitmap', async () => ({ width: 10, height: 10, close: vi.fn() }))
+    vi.stubGlobal('document', {
+      createElement: () => ({
+        width: 0,
+        height: 0,
+        getContext: () => ({ drawImage: vi.fn() }),
+        toBlob: (cb: (b: Blob | null) => void) => cb(new Blob(['jpeg'])),
+      }),
+    })
+  })
+
+  it('keeps the new file when a timeout happens after the row was saved', async () => {
+    let uploaded = ''
+    const { input, calls } = photoInput({
+      uploadNew: async (path) => {
+        uploaded = path
+        return { error: null }
+      },
+      saveRow: async () => { throw new Error('request timeout') },
+      lookup: async () => ({ error: null, photoPath: uploaded || 'team-1/old.jpg' }),
+    })
+    expect(await saveTeamPhoto(input)).toBeNull()
+    expect(calls.some((c) => c.startsWith('remove:'))).toBe(false)
+    expect(calls).toContain('refresh')
+  })
+
+  it('deletes the previous path returned by the save, not an older lookup', async () => {
+    const { input, calls } = photoInput({
+      lookup: async () => ({ error: null, photoPath: 'team-1/stale.jpg' }),
+      saveRow: async () => ({ error: null, previousPath: 'team-1/current.jpg' }),
+    })
+    expect(await saveTeamPhoto(input)).toBeNull()
+    expect(calls).toContain('remove:team-1/current.jpg')
+    expect(calls).not.toContain('remove:team-1/stale.jpg')
+  })
+
+  it('preserves the new file when a rejected save cannot be checked', async () => {
+    let lookups = 0
+    const { input, calls } = photoInput({
+      saveRow: async () => ({ error: { code: '23505', message: 'duplicate key' } }),
+      lookup: async () => {
+        lookups += 1
+        if (lookups === 1) return { error: null, photoPath: 'team-1/old.jpg' }
+        return { error: { code: '57014', message: 'timeout' }, photoPath: null }
+      },
+    })
+    expect(await saveTeamPhoto(input)).toBe(UPLOAD_ERR)
+    expect(calls.some((c) => c.startsWith('remove:'))).toBe(false)
+  })
+
+  it('preserves the new file when the check after a timeout fails', async () => {
+    let lookups = 0
+    const { input, calls } = photoInput({
+      saveRow: async () => { throw new Error('request timeout') },
+      lookup: async () => {
+        lookups += 1
+        if (lookups === 1) return { error: null, photoPath: 'team-1/old.jpg' }
+        return { error: { message: 'network down' }, photoPath: null }
+      },
+    })
+    expect(await saveTeamPhoto(input)).toBe(CONNECTION_UNSURE)
+    expect(calls.some((c) => c.startsWith('remove:'))).toBe(false)
+  })
+
+  it('removes only the losing file when another replacement wins', async () => {
+    let lookups = 0
+    const { input, calls } = photoInput({
+      saveRow: async () => { throw new Error('request timeout') },
+      lookup: async () => {
+        lookups += 1
+        return { error: null, photoPath: lookups === 1 ? 'team-1/old.jpg' : 'team-1/item-1-other.jpg' }
+      },
+    })
+    expect(await saveTeamPhoto(input)).toBe(UPLOAD_ERR)
+    expect(calls.some((c) => c.startsWith('remove:team-1/item-1-') && !c.endsWith('other.jpg'))).toBe(true)
+    expect(calls).not.toContain('remove:team-1/old.jpg')
+    expect(calls).not.toContain('remove:team-1/item-1-other.jpg')
+  })
+})
+
+describe('concurrent reviews', () => {
+  const photo = {
+    submission_id: 'sub-1',
+    photo_path: 'team-1/old.jpg',
+    submission_status: STATUS.submitted,
+  }
+
+  function attempt(over: Partial<Parameters<typeof reviewSubmission>[0]> = {}) {
+    const calls: string[] = []
+    const input: Parameters<typeof reviewSubmission>[0] = {
+      judgeId: 'judgeId' in over ? (over.judgeId ?? null) : 'judge-1',
+      expectedPath: over.expectedPath === undefined ? photo.photo_path : over.expectedPath,
+      nextStatus: over.nextStatus ?? STATUS.approved,
+      update: async () => {
+        calls.push('update')
+        return over.update ? over.update() : { error: null, updated: true }
+      },
+      readCurrent: async () => {
+        calls.push('read')
+        return over.readCurrent ? over.readCurrent() : { error: null, row: photo }
+      },
+      refresh: async () => { calls.push('refresh') },
+    }
+    return { input, calls }
+  }
+
+  it('lets the first judge approve and tells the second the photo was approved', async () => {
+    const winner = attempt()
+    expect(await reviewSubmission(winner.input)).toBeNull()
+    expect(winner.calls).toEqual(['update', 'refresh'])
+
+    const loser = attempt({
+      judgeId: 'judge-2',
+      nextStatus: STATUS.rejected,
+      update: async () => ({ error: null, updated: false }),
+      readCurrent: async () => ({
+        error: null,
+        row: { photo_path: photo.photo_path, submission_status: STATUS.approved },
+      }),
+    })
+    expect(await reviewSubmission(loser.input)).toBe(CONFLICT_APPROVED)
+    expect(loser.calls).toContain('refresh')
+  })
+
+  it('tells a judge who approves after a rejection', async () => {
+    const { input } = attempt({
+      update: async () => ({ error: null, updated: false }),
+      readCurrent: async () => ({
+        error: null,
+        row: { photo_path: photo.photo_path, submission_status: STATUS.rejected },
+      }),
+    })
+    expect(await reviewSubmission(input)).toBe(CONFLICT_REJECTED)
+  })
+
+  it('does not apply a decision to a photo that was replaced', async () => {
+    const { input, calls } = attempt({
+      update: async () => ({ error: null, updated: false }),
+      readCurrent: async () => ({
+        error: null,
+        row: { photo_path: 'team-1/new.jpg', submission_status: STATUS.submitted },
+      }),
+    })
+    expect(await reviewSubmission(input)).toBe(CONFLICT_REPLACED)
+    expect(calls).toEqual(['update', 'read', 'refresh'])
+  })
+
+  it('refreshes when the row changed in a way the screen cannot name', async () => {
+    const { input } = attempt({
+      update: async () => ({ error: null, updated: false }),
+      readCurrent: async () => ({ error: { code: '57014', message: 'timeout' }, row: null }),
+    })
+    expect(await reviewSubmission(input)).toBe(CONFLICT_CHANGED)
+  })
+
+  it('checks the row after a timeout instead of deciding again', async () => {
+    const { input, calls } = attempt({
+      update: async () => { throw new Error('request timeout') },
+      readCurrent: async () => ({
+        error: null,
+        row: { photo_path: photo.photo_path, submission_status: STATUS.approved },
+      }),
+    })
+    expect(await reviewSubmission(input)).toBeNull()
+    expect(calls.filter((c) => c === 'update')).toEqual(['update'])
+    expect(calls).toContain('refresh')
+  })
+
+  it('says the connection dropped when a timeout cannot be checked', async () => {
+    const { input, calls } = attempt({
+      update: async () => { throw new Error('request timeout') },
+      readCurrent: async () => { throw new Error('still offline') },
+    })
+    expect(await reviewSubmission(input)).toBe(CONNECTION_UNSURE)
+    expect(calls.filter((c) => c === 'update')).toEqual(['update'])
+  })
+
+  it('refuses a review when this browser is not a judge', async () => {
+    const { input, calls } = attempt({ judgeId: null })
+    expect(await reviewSubmission(input)).toBe(JUDGES_ONLY)
+    expect(calls).toEqual([])
+  })
+
+  it('reports a permission error from the database without applying the decision', async () => {
+    const { input, calls } = attempt({
+      update: async () => ({ error: { code: '42501', message: 'permission denied' }, updated: false }),
+    })
+    expect(await reviewSubmission(input)).toBe(PERMISSION_ERR)
+    expect(calls).toEqual(['update'])
+  })
+})
+
+describe('photo reloads', () => {
+  it('drops an older reload that finishes after a newer one', () => {
+    const gate = createLoadGate()
+    const first = gate.start()
+    const second = gate.start()
+    const shown: string[] = []
+    const apply = (gen: number, value: string) => {
+      if (gate.isCurrent(gen)) shown.push(value)
+    }
+    apply(second, 'newer')
+    apply(first, 'older')
+    expect(shown).toEqual(['newer'])
+  })
+
+  it('ignores a second review click for the same photo', () => {
+    const inflight = new Set<string>()
+    expect(claimAction(inflight, 'sub-1')).toBe(true)
+    expect(claimAction(inflight, 'sub-1')).toBe(false)
+    expect(claimAction(inflight, 'sub-2')).toBe(false)
   })
 })

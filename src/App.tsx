@@ -5,7 +5,7 @@ import {
   type FormEvent,
   type ReactNode,
 } from "react";
-import { useHunt } from "./use-hunt";
+import { CONNECTION_UNSURE, useHunt } from "./use-hunt";
 import { photoUrl } from "./supabase";
 import { STATUS, countsForScore } from "./types";
 import type { Item, PlayerWithTeam, SubmissionStatus, SubmissionWithRefs } from "./types";
@@ -231,6 +231,7 @@ function GalleryTab({
   me,
   judge,
   busy,
+  reviewing,
   onReview,
   onDelete,
 }: {
@@ -239,6 +240,7 @@ function GalleryTab({
   me: PlayerWithTeam | null;
   judge: boolean;
   busy: Record<string, "upload" | "delete">;
+  reviewing: Record<string, true>;
   onReview: (s: SubmissionWithRefs, status: SubmissionStatus) => void;
   onDelete: (s: SubmissionWithRefs) => void;
 }) {
@@ -252,6 +254,7 @@ function GalleryTab({
       {shown.map((s) => {
         const item = s.fk_item_id ? itemsById.get(s.fk_item_id) : undefined;
         const rejected = s.submission_status === STATUS.rejected;
+        const reviewBusy = Object.keys(reviewing).length > 0;
         return (
           <div
             key={s.submission_id}
@@ -291,6 +294,7 @@ function GalleryTab({
                   {s.submission_status !== STATUS.approved && (
                     <button
                       className="alt sm"
+                      disabled={reviewBusy}
                       onClick={() => onReview(s, STATUS.approved)}
                     >
                       Approve
@@ -299,6 +303,7 @@ function GalleryTab({
                   {!rejected && (
                     <button
                       className="alt sm"
+                      disabled={reviewBusy}
                       onClick={() => onReview(s, STATUS.rejected)}
                     >
                       Reject
@@ -403,9 +408,9 @@ function App(): ReactNode {
   const onFile = (item: Item, file: File) => {
     void h.upload(item, file).then(
       (e) => {
-        setToast(
-          e ? "Upload failed: " + e : `Photo sent for “${item.item_name}”`,
-        );
+        if (!e) setToast(`Photo sent for “${item.item_name}”`);
+        else if (e === CONNECTION_UNSURE) setToast(e);
+        else setToast("Upload failed: " + e);
       },
       () => setToast("Upload failed: Couldn’t save that photo. Try again."),
     );
@@ -517,6 +522,7 @@ function App(): ReactNode {
             me={me}
             judge={h.judge}
             busy={h.busy}
+            reviewing={h.reviewing}
             onReview={onReview}
             onDelete={onDelete}
           />

@@ -196,6 +196,15 @@ export type Database = {
       }
       judge_login: { Args: { p_pin: string }; Returns: boolean }
       my_team_id: { Args: Record<PropertyKey, never>; Returns: string }
+      replace_team_photo: {
+        Args: {
+          p_item_id: string
+          p_photo_path: string
+          p_player_id: string
+          p_team_id: string
+        }
+        Returns: string
+      }
     }
     Enums: {
       "Item Status": "Not Started" | "Submitted" | "Approved" | "Rejected"

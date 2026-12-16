@@ -9,10 +9,76 @@ const PHOTOS_ERR = 'Couldn’t load photos. Check your connection and try again.
 
 const UPLOAD_ERR = 'Couldn’t save that photo. Try again.'
 const DELETE_ERR = 'Couldn’t delete that photo. Try again.'
+const REVIEW_ERR = 'Couldn’t update that photo'
 const LOOKUP_ERR = 'Couldn’t check the current photo, so it was left unchanged. Try again.'
 const UNREADABLE_PHOTO = 'That file isn’t a photo this phone can read'
 const OLD_FILE_ERR = 'Your new photo is saved, but the previous file could not be removed.'
 const STORED_FILE_ERR = 'The photo was removed from the hunt, but the file is still stored.'
+export const JUDGES_ONLY = 'Judges only'
+export const PERMISSION_ERR = 'You no longer have permission to perform this action.'
+export const CONFLICT_APPROVED = 'Another judge already approved this photo.'
+export const CONFLICT_REJECTED = 'Another judge already rejected this photo.'
+export const CONFLICT_REPLACED = 'This photo was replaced by another user.'
+export const CONFLICT_DELETED = 'This photo was already deleted.'
+export const CONFLICT_CHANGED = 'Someone else changed this record. The latest information has been loaded.'
+export const CONNECTION_UNSURE = 'Your request may have succeeded, but the connection was interrupted. Please refresh to verify.'
+
+type PhotoSnapshot = {
+  photo_path: string | null
+  submission_status: SubmissionStatus | null
+}
+
+/** A load applies only when no later load has started. */
+export function createLoadGate() {
+  let latest = 0
+  return {
+    start() {
+      latest += 1
+      return latest
+    },
+    isCurrent(gen: number) {
+      return gen === latest
+    },
+  }
+}
+
+/** True when the failure may mean the write reached the database. Postgres and PostgREST codes are definite. */
+export function isUncertainFailure(error: unknown): boolean {
+  if (error == null || typeof error !== 'object' || !('code' in error)) return true
+  const code = (error as { code: unknown }).code
+  if (code == null || code === '') return true
+  const text = String(code)
+  if (/^[0-9A-Z]{5}$/.test(text)) return false
+  if (text.startsWith('PGRST')) return false
+  return true
+}
+
+function isPermissionFailure(error: unknown): boolean {
+  if (error == null || typeof error !== 'object' || !('code' in error)) return false
+  const code = String((error as { code: unknown }).code ?? '')
+  return code === '42501' || code === 'PGRST301'
+}
+
+/** While one review is in flight, another click in this browser does not start a second request. */
+export function claimAction(inflight: Set<string>, id: string): boolean {
+  if (inflight.size > 0) return false
+  inflight.add(id)
+  return true
+}
+
+export function reviewConflictMessage(current: PhotoSnapshot | null, expectedPath: string | null): string {
+  if (!current) return CONFLICT_DELETED
+  if (current.photo_path !== expectedPath) return CONFLICT_REPLACED
+  if (current.submission_status === STATUS.approved) return CONFLICT_APPROVED
+  if (current.submission_status === STATUS.rejected) return CONFLICT_REJECTED
+  return CONFLICT_CHANGED
+}
+
+export function deleteConflictMessage(current: { photo_path: string | null } | null, expectedPath: string | null): string {
+  if (!current) return CONFLICT_DELETED
+  if (current.photo_path !== expectedPath) return CONFLICT_REPLACED
+  return DELETE_ERR
+}
 
 const logFailure = (what: string, detail: unknown) => {
   console.error(what, detail)
@@ -85,13 +151,70 @@ type SaveTeamPhotoInput = {
     photo_path: string
     submission_status: typeof STATUS.submitted
     last_modified: string
-  }) => Promise<StorageResult>
+  }) => Promise<{ error: unknown; previousPath?: string | null }>
   removeFile: (path: string) => Promise<StorageResult>
   refresh: () => Promise<void>
   notify: (message: string) => void
 }
 
-/** Uploads a team photo. Deletes the previous file only after the new row is saved. */
+async function finishSavedPhoto(
+  input: SaveTeamPhotoInput,
+  path: string,
+  previousPath: string | null,
+): Promise<string | null> {
+  try {
+    await input.refresh()
+  } catch (refreshErr) {
+    logFailure('Could not refresh photos after upload', refreshErr)
+    input.notify(PHOTOS_ERR)
+  }
+  if (previousPath && previousPath !== path) {
+    try {
+      const removed = await input.removeFile(previousPath)
+      if (removed.error) {
+        logFailure('Could not remove the previous photo', removed.error)
+        input.notify(OLD_FILE_ERR)
+      }
+    } catch (removeErr) {
+      logFailure('Could not remove the previous photo', removeErr)
+      input.notify(OLD_FILE_ERR)
+    }
+  }
+  return null
+}
+
+/**
+ * Deletes a new file only after a lookup shows the submission does not point at it.
+ * A failed lookup leaves the file in place. A lost response does not delete the
+ * previous file, because only the database function knows which path it replaced.
+ */
+async function settleUpload(
+  input: SaveTeamPhotoInput,
+  uploadedPath: string,
+  uncertain: boolean,
+): Promise<string | null> {
+  let check: { error: unknown; photoPath: string | null }
+  try {
+    check = await input.lookup()
+  } catch (lookupErr) {
+    logFailure('Could not check whether the photo was saved', lookupErr)
+    return uncertain ? CONNECTION_UNSURE : UPLOAD_ERR
+  }
+  if (check.error) {
+    logFailure('Could not check whether the photo was saved', check.error)
+    return uncertain ? CONNECTION_UNSURE : UPLOAD_ERR
+  }
+  if (check.photoPath === uploadedPath) return finishSavedPhoto(input, uploadedPath, null)
+  try {
+    const removed = await input.removeFile(uploadedPath)
+    if (removed.error) logFailure('Could not remove uncommitted photo', removed.error)
+  } catch (cleanupErr) {
+    logFailure('Could not remove uncommitted photo', cleanupErr)
+  }
+  return UPLOAD_ERR
+}
+
+/** Uploads a team photo. Deletes the previous file only after the database names it. */
 export async function saveTeamPhoto(input: SaveTeamPhotoInput): Promise<string | null> {
   let uploadedPath: string | null = null
   try {
@@ -100,7 +223,6 @@ export async function saveTeamPhoto(input: SaveTeamPhotoInput): Promise<string |
       logFailure('Could not look up the current photo', existing.error)
       return LOOKUP_ERR
     }
-    const previousPath = existing.photoPath
     const blob = await shrink(input.file)
     if (!blob) return UNREADABLE_PHOTO
     const path = `${input.teamId}/${input.itemId}-${Date.now()}.jpg`
@@ -122,42 +244,13 @@ export async function saveTeamPhoto(input: SaveTeamPhotoInput): Promise<string |
     })
     if (saved.error) {
       logFailure('Photo record update failed', saved.error)
-      const removed = await input.removeFile(path)
-      if (removed.error) logFailure('Could not remove uncommitted photo', removed.error)
-      uploadedPath = null
-      return UPLOAD_ERR
+      return settleUpload(input, path, isUncertainFailure(saved.error))
     }
-    uploadedPath = null
-    try {
-      await input.refresh()
-    } catch (refreshErr) {
-      logFailure('Could not refresh photos after upload', refreshErr)
-      input.notify(PHOTOS_ERR)
-    }
-    if (previousPath && previousPath !== path) {
-      try {
-        const removed = await input.removeFile(previousPath)
-        if (removed.error) {
-          logFailure('Could not remove the previous photo', removed.error)
-          input.notify(OLD_FILE_ERR)
-        }
-      } catch (removeErr) {
-        logFailure('Could not remove the previous photo', removeErr)
-        input.notify(OLD_FILE_ERR)
-      }
-    }
-    return null
+    return finishSavedPhoto(input, path, saved.previousPath ?? null)
   } catch (e) {
     logFailure('Photo upload failed', e)
-    if (uploadedPath) {
-      try {
-        const removed = await input.removeFile(uploadedPath)
-        if (removed.error) logFailure('Could not remove uncommitted photo', removed.error)
-      } catch (cleanupErr) {
-        logFailure('Could not remove uncommitted photo', cleanupErr)
-      }
-    }
-    return UPLOAD_ERR
+    if (!uploadedPath) return UPLOAD_ERR
+    return settleUpload(input, uploadedPath, true)
   }
 }
 
@@ -165,47 +258,146 @@ type DeleteTeamPhotoInput = {
   submissionId: string
   photoPath: string | null
   deleteRow: () => Promise<{ error: unknown; deleted: boolean }>
+  readCurrent: () => Promise<{ error: unknown; row: { photo_path: string | null } | null }>
   removeFile: (path: string) => Promise<StorageResult>
   refresh: () => Promise<void>
   notify: (message: string) => void
 }
 
-/** Deletes the submission row first, then the stored file. */
+type ReviewInput = {
+  judgeId: string | null
+  expectedPath: string | null
+  nextStatus: SubmissionStatus
+  update: () => Promise<{ error: unknown; updated: boolean }>
+  readCurrent: () => Promise<{ error: unknown; row: PhotoSnapshot | null }>
+  refresh: () => Promise<void>
+}
+
+async function refreshQuietly(refresh: () => Promise<void>, notify?: (message: string) => void) {
+  try {
+    await refresh()
+  } catch (refreshErr) {
+    logFailure('Could not refresh photos', refreshErr)
+    notify?.(PHOTOS_ERR)
+  }
+}
+
+async function removeStoredFile(input: DeleteTeamPhotoInput): Promise<string | null> {
+  let storageWarning: string | null = null
+  if (input.photoPath) {
+    try {
+      const removed = await input.removeFile(input.photoPath)
+      if (removed.error) {
+        logFailure('Could not remove stored photo', removed.error)
+        storageWarning = STORED_FILE_ERR
+      }
+    } catch (removeErr) {
+      logFailure('Could not remove stored photo', removeErr)
+      storageWarning = STORED_FILE_ERR
+    }
+  }
+  await refreshQuietly(input.refresh, input.notify)
+  return storageWarning
+}
+
+async function explainDeleteMiss(input: DeleteTeamPhotoInput): Promise<string> {
+  try {
+    const current = await input.readCurrent()
+    if (current.error) return CONFLICT_CHANGED
+    return deleteConflictMessage(current.row, input.photoPath)
+  } catch (readErr) {
+    logFailure('Could not reload the photo after a delete conflict', readErr)
+    return CONFLICT_CHANGED
+  }
+}
+
+/** A thrown or transport-level delete may already have removed the row. Check before touching storage. */
+async function settleUncertainDelete(input: DeleteTeamPhotoInput): Promise<string | null> {
+  try {
+    const current = await input.readCurrent()
+    if (current.error) return CONNECTION_UNSURE
+    if (!current.row) return removeStoredFile(input)
+    await refreshQuietly(input.refresh, input.notify)
+    if (current.row.photo_path !== input.photoPath) return CONFLICT_REPLACED
+    return DELETE_ERR
+  } catch (readErr) {
+    logFailure('Could not check the photo after a delete error', readErr)
+    return CONNECTION_UNSURE
+  }
+}
+
+/** Deletes the submission row first, then the stored file. A miss leaves a replaced photo in place. */
 export async function deleteTeamPhoto(input: DeleteTeamPhotoInput): Promise<string | null> {
   try {
     const deleted = await input.deleteRow()
     if (deleted.error) {
       logFailure('Photo delete failed', deleted.error)
-      return DELETE_ERR
+      if (isUncertainFailure(deleted.error)) return settleUncertainDelete(input)
+      return isPermissionFailure(deleted.error) ? PERMISSION_ERR : DELETE_ERR
     }
     if (!deleted.deleted) {
-      logFailure('Photo delete removed no rows', input.submissionId)
-      return DELETE_ERR
+      const message = await explainDeleteMiss(input)
+      await refreshQuietly(input.refresh, input.notify)
+      return message
     }
-    let storageWarning: string | null = null
-    if (input.photoPath) {
-      try {
-        const removed = await input.removeFile(input.photoPath)
-        if (removed.error) {
-          logFailure('Could not remove stored photo', removed.error)
-          storageWarning = STORED_FILE_ERR
-        }
-      } catch (removeErr) {
-        logFailure('Could not remove stored photo', removeErr)
-        storageWarning = STORED_FILE_ERR
-      }
-    }
-    try {
-      await input.refresh()
-    } catch (refreshErr) {
-      logFailure('Could not refresh photos after delete', refreshErr)
-      input.notify(PHOTOS_ERR)
-    }
-    return storageWarning
+    return removeStoredFile(input)
   } catch (e) {
     logFailure('Photo delete failed', e)
-    return DELETE_ERR
+    return settleUncertainDelete(input)
   }
+}
+
+async function explainReviewMiss(input: ReviewInput): Promise<string> {
+  try {
+    const current = await input.readCurrent()
+    if (current.error) return CONFLICT_CHANGED
+    return reviewConflictMessage(current.row, input.expectedPath)
+  } catch (readErr) {
+    logFailure('Could not reload the photo after a review conflict', readErr)
+    return CONFLICT_CHANGED
+  }
+}
+
+/** A thrown review may already have changed the row. Read it back instead of sending the decision again. */
+async function settleReview(input: ReviewInput): Promise<string | null> {
+  try {
+    const current = await input.readCurrent()
+    if (current.error) return CONNECTION_UNSURE
+    await refreshQuietly(input.refresh)
+    if (!current.row) return CONFLICT_DELETED
+    if (current.row.photo_path !== input.expectedPath) return CONFLICT_REPLACED
+    if (current.row.submission_status === input.nextStatus) return null
+    return reviewConflictMessage(current.row, input.expectedPath)
+  } catch (readErr) {
+    logFailure('Could not check the photo after a review error', readErr)
+    return CONNECTION_UNSURE
+  }
+}
+
+/** Applies a judge decision only when the caller reports that the expected row changed. */
+export async function reviewSubmission(input: ReviewInput): Promise<string | null> {
+  if (!input.judgeId) return JUDGES_ONLY
+  let result: { error: unknown; updated: boolean }
+  try {
+    result = await input.update()
+  } catch (e) {
+    logFailure('Photo review failed', e)
+    return settleReview(input)
+  }
+  if (result.error) {
+    if (isUncertainFailure(result.error)) {
+      logFailure('Photo review failed', result.error)
+      return settleReview(input)
+    }
+    return isPermissionFailure(result.error) ? PERMISSION_ERR : REVIEW_ERR
+  }
+  if (!result.updated) {
+    const message = await explainReviewMiss(input)
+    await refreshQuietly(input.refresh)
+    return message
+  }
+  await refreshQuietly(input.refresh)
+  return null
 }
 
 export function useHunt() {
@@ -215,14 +407,19 @@ export function useHunt() {
   const [items, setItems] = useState<Item[]>([])
   const [subs, setSubs] = useState<SubmissionWithRefs[]>([])
   const [busy, setBusy] = useState<Record<string, 'upload' | 'delete'>>({})
+  const [reviewing, setReviewing] = useState<Record<string, true>>({})
   const [err, setErr] = useState('')
   const started = useRef(false)
+  const loads = useRef(createLoadGate())
+  const reviewingIds = useRef(new Set<string>())
 
   const loadSubs = useCallback(async (): Promise<string | null> => {
+    const gen = loads.current.start()
     const { data, error } = await sb
       .from('submissions')
       .select('*, teams(team_name), players(player_name)')
       .order('created_at', { ascending: false })
+    if (!loads.current.isCurrent(gen)) return null
     if (error) {
       setErr(PHOTOS_ERR)
       return PHOTOS_ERR
@@ -337,6 +534,8 @@ export function useHunt() {
     setMe(null)
     setJudgeId(null)
     setSubs([])
+    setReviewing({})
+    reviewingIds.current.clear()
     setErr('')
     const { error: signInError } = await sb.auth.signInAnonymously()
     setScreen('join')
@@ -383,8 +582,13 @@ export function useHunt() {
         return { error: up.error }
       },
       saveRow: async (row) => {
-        const { error } = await sb.from('submissions').upsert(row, { onConflict: 'fk_item_id,fk_team_id' })
-        return { error }
+        const { data, error } = await sb.rpc('replace_team_photo', {
+          p_item_id: row.fk_item_id,
+          p_team_id: row.fk_team_id,
+          p_player_id: row.fk_player_id,
+          p_photo_path: row.photo_path,
+        })
+        return { error, previousPath: typeof data === 'string' && data ? data : null }
       },
       removeFile: async (path) => {
         const removed = await sb.storage.from('photos').remove([path])
@@ -404,8 +608,18 @@ export function useHunt() {
       submissionId: s.submission_id,
       photoPath: s.photo_path,
       deleteRow: async () => {
-        const { data, error } = await sb.from('submissions').delete().eq('submission_id', s.submission_id).select('submission_id')
+        const matchId = sb.from('submissions').delete().eq('submission_id', s.submission_id)
+        const matchPath = s.photo_path == null ? matchId.is('photo_path', null) : matchId.eq('photo_path', s.photo_path)
+        const { data, error } = await matchPath.select('submission_id')
         return { error, deleted: !!data?.length }
+      },
+      readCurrent: async () => {
+        const { data, error } = await sb
+          .from('submissions')
+          .select('photo_path')
+          .eq('submission_id', s.submission_id)
+          .maybeSingle()
+        return { error, row: data }
       },
       removeFile: async (path) => {
         const removed = await sb.storage.from('photos').remove([path])
@@ -419,17 +633,51 @@ export function useHunt() {
     return withItemBusy(setBusy, itemId, 'delete', run)
   }
 
-  /** Judges only. Returns an error message, or null on success. */
+  /** Judges only. Returns an error message, or null on success. A second click while this photo is saving is ignored. */
   const review = async (s: SubmissionWithRefs, status: SubmissionStatus): Promise<string | null> => {
-    if (!judgeId) return 'Judges only'
-    const { error } = await sb
-      .from('submissions')
-      .update({ submission_status: status, fk_last_judge_id: judgeId, last_modified: new Date().toISOString() })
-      .eq('submission_id', s.submission_id)
-    if (error) return 'Couldn’t update that photo'
-    await loadSubs()
-    return null
+    if (!judgeId) return JUDGES_ONLY
+    if (!claimAction(reviewingIds.current, s.submission_id)) return null
+    setReviewing(current => ({ ...current, [s.submission_id]: true }))
+    try {
+      return await reviewSubmission({
+        judgeId,
+        expectedPath: s.photo_path,
+        nextStatus: status,
+        update: async () => {
+          const patch = {
+            submission_status: status,
+            fk_last_judge_id: judgeId,
+            last_modified: new Date().toISOString(),
+          }
+          const matchId = sb.from('submissions').update(patch).eq('submission_id', s.submission_id)
+          const matchStatus = s.submission_status == null
+            ? matchId.is('submission_status', null)
+            : matchId.eq('submission_status', s.submission_status)
+          const matchPath = s.photo_path == null
+            ? matchStatus.is('photo_path', null)
+            : matchStatus.eq('photo_path', s.photo_path)
+          const { data, error } = await matchPath.select('submission_id')
+          return { error, updated: !!data?.length }
+        },
+        readCurrent: async () => {
+          const { data, error } = await sb
+            .from('submissions')
+            .select('photo_path, submission_status')
+            .eq('submission_id', s.submission_id)
+            .maybeSingle()
+          return { error, row: data }
+        },
+        refresh: async () => { await loadSubs() },
+      })
+    } finally {
+      reviewingIds.current.delete(s.submission_id)
+      setReviewing(current => {
+        const next = { ...current }
+        delete next[s.submission_id]
+        return next
+      })
+    }
   }
 
-  return { screen, me, judge: judgeId !== null, items, subs, busy, err, setErr, join, leave, judgeLogin, upload, removePhoto, review }
+  return { screen, me, judge: judgeId !== null, items, subs, busy, reviewing, err, setErr, join, leave, judgeLogin, upload, removePhoto, review }
 }
