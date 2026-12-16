@@ -327,6 +327,46 @@ function useDismissToast(toast: string, setToast: (value: string) => void) {
   }, [toast, setToast]);
 }
 
+function Dialog({
+  title,
+  titleId = "confirm-title",
+  cardClassName,
+  onClose,
+  children,
+  actions,
+}: {
+  title: string;
+  titleId?: string;
+  cardClassName?: string;
+  onClose: () => void;
+  children?: ReactNode;
+  actions?: ReactNode;
+}) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  return (
+    <div className="confirm" role="presentation" onClick={onClose}>
+      <div
+        className={"confirm-card" + (cardClassName ? ` ${cardClassName}` : "")}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <h2 id={titleId}>{title}</h2>
+        {children}
+        {actions && <div className="confirm-actions">{actions}</div>}
+      </div>
+    </div>
+  );
+}
+
 function ScoresTab({
   itemsById,
   subs,
@@ -381,17 +421,10 @@ function App(): ReactNode {
   const [pendingDelete, setPendingDelete] = useState<SubmissionWithRefs | null>(
     null,
   );
+  const [pendingLeave, setPendingLeave] = useState(false);
+  const [showRules, setShowRules] = useState(false);
 
   useDismissToast(toast, setToast);
-
-  useEffect(() => {
-    if (!pendingDelete) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setPendingDelete(null);
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [pendingDelete]);
 
   const me = h.me?.fk_team_id ? h.me : null;
   const activeTab: Tab = !me && tab === "hunt" ? "gallery" : tab;
@@ -404,6 +437,9 @@ function App(): ReactNode {
       ? itemsById.get(pendingDelete.fk_item_id)?.item_name
       : undefined
     : "";
+  const leaveTitle = me
+    ? `Are you sure you want to leave ${me.teams?.team_name || "your team"}?`
+    : "Are you sure you want to stop judging the scavenger hunt?";
 
   const onFile = (item: Item, file: File) => {
     void h.upload(item, file).then(
@@ -429,6 +465,17 @@ function App(): ReactNode {
       },
       () => setToast("Couldn’t delete that photo. Try again."),
     );
+  };
+
+  const confirmLeave = () => {
+    setPendingLeave(false);
+    setPendingDelete(null);
+    setShowRules(false);
+    setJudgeForm(false);
+    setTab("hunt");
+    void h.leave().then((e) => {
+      if (e) setToast(e);
+    });
   };
 
   const onReview = async (s: SubmissionWithRefs, status: SubmissionStatus) => {
@@ -477,20 +524,24 @@ function App(): ReactNode {
             {me && h.judge ? " · Judge" : ""}
           </p>
         </div>
-        <button
-          type="button"
-          className="header-x"
-          aria-label={me ? "Leave this team" : "Leave judge view"}
-          onClick={() => {
-            setJudgeForm(false);
-            setTab("hunt");
-            void h.leave().then((e) => {
-              if (e) setToast(e);
-            });
-          }}
-        >
-          <span aria-hidden="true">×</span>
-        </button>
+        <div className="header-actions">
+          <button
+            type="button"
+            className="header-x"
+            aria-label="Game rules"
+            onClick={() => setShowRules(true)}
+          >
+            <span aria-hidden="true">?</span>
+          </button>
+          <button
+            type="button"
+            className="header-x"
+            aria-label={me ? "Leave this team" : "Leave judge view"}
+            onClick={() => setPendingLeave(true)}
+          >
+            <span aria-hidden="true">×</span>
+          </button>
+        </div>
       </header>
       <nav>
         {tabs.map(([k, label]) => (
@@ -533,26 +584,11 @@ function App(): ReactNode {
       </main>
       {toast && <div id="toast">{toast}</div>}
       {pendingDelete && (
-        <div
-          className="confirm"
-          role="presentation"
-          onClick={() => setPendingDelete(null)}
-        >
-          <div
-            className="confirm-card"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="confirm-title"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <h2 id="confirm-title">Delete this photo?</h2>
-            <p>
-              {pendingName
-                ? `This removes the photo for ${pendingName}.`
-                : "This removes the photo."}{" "}
-              You can add another one later.
-            </p>
-            <div className="confirm-actions">
+        <Dialog
+          title="Delete this photo?"
+          onClose={() => setPendingDelete(null)}
+          actions={
+            <>
               <button
                 type="button"
                 className="alt"
@@ -563,9 +599,59 @@ function App(): ReactNode {
               <button type="button" className="danger" onClick={confirmDelete}>
                 Delete
               </button>
-            </div>
-          </div>
-        </div>
+            </>
+          }
+        >
+          <p>
+            {pendingName
+              ? `This removes the photo for ${pendingName}.`
+              : "This removes the photo."}{" "}
+            You can add another one later.
+          </p>
+        </Dialog>
+      )}
+      {pendingLeave && (
+        <Dialog
+          title={leaveTitle}
+          titleId="leave-title"
+          onClose={() => setPendingLeave(false)}
+          actions={
+            <>
+              <button
+                type="button"
+                className="alt"
+                onClick={() => setPendingLeave(false)}
+              >
+                Cancel
+              </button>
+              <button type="button" onClick={confirmLeave}>
+                Confirm
+              </button>
+            </>
+          }
+        />
+      )}
+      {showRules && (
+        <Dialog
+          title="Rules"
+          titleId="rules-title"
+          cardClassName="confirm-scroll"
+          onClose={() => setShowRules(false)}
+          actions={
+            <button
+              type="button"
+              className="alt"
+              onClick={() => setShowRules(false)}
+            >
+              Close
+            </button>
+          }
+        >
+          <p>
+            Rules content will go here. No game rules were found in the project
+            yet—paste the official rules when ready.
+          </p>
+        </Dialog>
       )}
     </>
   );

@@ -5,6 +5,7 @@ h1,h2,.name{font-family:Rockwell,"Roboto Slab",Georgia,serif}
 header{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;background:var(--pine);color:var(--chalk);padding:calc(14px + env(safe-area-inset-top,0px)) 16px 12px}
 header h1{margin:0;font-size:22px}
 header p{margin:2px 0 0;font-size:14px;opacity:.85}
+.header-actions{display:flex;flex:none;align-items:flex-start;gap:4px}
 button.header-x{flex:none;width:40px;height:40px;margin:0;padding:0;border-radius:8px;background:transparent;color:var(--chalk);font:700 30px/1 system-ui,sans-serif;cursor:pointer}
 button.header-x:hover{background:rgb(255 255 255 / 14%)}
 main{max-width:640px;margin:0 auto;padding:4px 14px 90px}
@@ -58,6 +59,8 @@ button.del:disabled{opacity:0;pointer-events:none}
 .confirm{position:fixed;inset:0;z-index:20;display:grid;place-items:center;padding:18px;background:rgb(20 32 26 / 55%)}
 .confirm-card{width:min(100%,380px);background:var(--card);color:var(--ink);border-radius:12px;padding:18px 18px 16px}
 .confirm-card h2{margin:0 0 6px;font-size:22px}
+.confirm-card h2 + .confirm-actions{margin-top:10px}
 .confirm-card p{margin:0 0 16px}
+.confirm-card.confirm-scroll{max-height:80vh;overflow:auto}
 .confirm-actions{display:flex;justify-content:flex-end;gap:8px}
 button.danger{background:var(--rust)}
