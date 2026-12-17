@@ -50,6 +50,7 @@ export type Database = {
           item_id: string
           item_name: string
           item_points: number
+          item_type: Database["public"]["Enums"]["item_type"]
           sort_by: number
         }
         ComputedFields: never
@@ -57,12 +58,14 @@ export type Database = {
           item_id?: string
           item_name: string
           item_points: number
+          item_type?: Database["public"]["Enums"]["item_type"]
           sort_by?: number
         }
         Update: {
           item_id?: string
           item_name?: string
           item_points?: number
+          item_type?: Database["public"]["Enums"]["item_type"]
           sort_by?: number
         }
         Relationships: []
@@ -243,6 +246,14 @@ export type Database = {
       }
       judge_login: { Args: { p_pin: string }; Returns: boolean }
       my_team_id: { Args: Record<PropertyKey, never>; Returns: string }
+      check_off_team_item: {
+        Args: {
+          p_item_id: string
+          p_player_id: string
+          p_team_id: string
+        }
+        Returns: string
+      }
       replace_team_photo: {
         Args: {
           p_item_id: string
@@ -255,6 +266,7 @@ export type Database = {
     }
     Enums: {
       "Item Status": "Not Started" | "Submitted" | "Approved" | "Rejected"
+      item_type: "IRL" | "Photo" | "Video" | "Any"
     }
     CompositeTypes: {
       [_ in never]: never
@@ -383,6 +395,7 @@ export const Constants = {
   public: {
     Enums: {
       "Item Status": ["Not Started", "Submitted", "Approved", "Rejected"],
+      item_type: ["IRL", "Photo", "Video", "Any"],
     },
   },
 } as const

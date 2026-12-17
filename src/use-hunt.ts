@@ -8,18 +8,23 @@ import {
 } from './hunt-clock'
 import type { HuntClockView, HuntDurations } from './hunt-clock'
 import { sb } from './supabase'
-import { STATUS } from './types'
+import { STATUS, allowsCheckoff, allowsPhoto, allowsVideo, mediaKind } from './types'
 import type { Item, PlayerWithTeam, Screen, SubmissionStatus, SubmissionWithRefs, TeamRef } from './types'
 
 export const MAX_PHOTO_BYTES = 15 * 1024 * 1024
+export const MAX_VIDEO_BYTES = 50 * 1024 * 1024
+export const VIDEO_MIME_TYPES = ['video/mp4', 'video/webm', 'video/quicktime'] as const
 const SIGN_IN_ERR = 'Couldn’t sign in. Refresh and try again.'
 const PHOTOS_ERR = 'Couldn’t load photos. Check your connection and try again.'
 
 const UPLOAD_ERR = 'Couldn’t save that photo. Try again.'
+const VIDEO_UPLOAD_ERR = 'Couldn’t save that video. Try again.'
+const CHECKOFF_ERR = 'Couldn’t mark that item complete. Try again.'
 const DELETE_ERR = 'Couldn’t delete that photo. Try again.'
 const REVIEW_ERR = 'Couldn’t update that photo'
 const LOOKUP_ERR = 'Couldn’t check the current photo, so it was left unchanged. Try again.'
 const UNREADABLE_PHOTO = 'That file isn’t a photo this phone can read'
+const UNREADABLE_VIDEO = 'That file isn’t a video this phone can use'
 const OLD_FILE_ERR = 'Your new photo is saved, but the previous file could not be removed.'
 const STORED_FILE_ERR = 'The photo was removed from the hunt, but the file is still stored.'
 export const JUDGES_ONLY = 'Judges only'
@@ -39,6 +44,10 @@ export const HUNT_ALREADY_STOPPED = 'The hunt clock is already stopped.'
 export const HUNT_ALREADY_PAUSED = 'The hunt is already paused.'
 export const HUNT_NOT_PAUSED = 'The hunt is not paused.'
 export const PHOTO_ACCEPTED = 'That photo was already accepted.'
+export const ITEM_NEEDS_FILE = 'That item needs a photo or video.'
+export const ITEM_NEEDS_CHECKOFF = 'That item is completed in person, not with a file.'
+export const ITEM_NEEDS_PHOTO = 'That item needs a photo.'
+export const ITEM_NEEDS_VIDEO = 'That item needs a video.'
 const CLOCK_PAUSE_ERR = 'Couldn’t pause the hunt. Try again.'
 const CLOCK_RESUME_ERR = 'Couldn’t resume the hunt. Try again.'
 
@@ -113,20 +122,46 @@ const logFailure = (what: string, detail: unknown) => {
 }
 
 const TOO_LARGE = 'That photo is too large. Choose one under 15 MB.'
+const VIDEO_TOO_LARGE = 'That video is too large. Choose one under 50 MB.'
 
 /** Returns the user-facing message when a file is over the photo limit, or null. */
 export function photoSizeError(bytes: number): string | null {
   return bytes > MAX_PHOTO_BYTES ? TOO_LARGE : null
 }
 
+/** Returns the user-facing message when a file is over the video limit, or null. */
+export function videoSizeError(bytes: number): string | null {
+  return bytes > MAX_VIDEO_BYTES ? VIDEO_TOO_LARGE : null
+}
+
+export function videoTypeError(mime: string): string | null {
+  return (VIDEO_MIME_TYPES as readonly string[]).includes(mime) ? null : UNREADABLE_VIDEO
+}
+
+export function videoExtension(file: File): string | null {
+  if (file.type === 'video/mp4') return 'mp4'
+  if (file.type === 'video/webm') return 'webm'
+  if (file.type === 'video/quicktime') return 'mov'
+  const name = file.name.toLowerCase()
+  if (name.endsWith('.mp4')) return 'mp4'
+  if (name.endsWith('.webm')) return 'webm'
+  if (name.endsWith('.mov')) return 'mov'
+  return null
+}
+
+export function storageBucketForPath(path: string): 'photos' | 'videos' {
+  return mediaKind(path) === 'video' ? 'videos' : 'photos'
+}
+
 type StorageResult = { error: unknown }
-type SetBusy = (update: (b: Record<string, 'upload' | 'delete'>) => Record<string, 'upload' | 'delete'>) => void
+export type BusyKind = 'upload' | 'delete' | 'checkoff'
+type SetBusy = (update: (b: Record<string, BusyKind>) => Record<string, BusyKind>) => void
 
 /** Sets the item busy flag for the duration of run, including when run throws. */
 export async function withItemBusy<T>(
   setBusy: SetBusy,
   itemId: string,
-  kind: 'upload' | 'delete',
+  kind: BusyKind,
   run: () => Promise<T>,
 ): Promise<T> {
   setBusy(b => ({ ...b, [itemId]: kind }))
@@ -288,6 +323,182 @@ export async function saveTeamPhoto(input: SaveTeamPhotoInput): Promise<string |
   }
 }
 
+type SaveTeamVideoInput = {
+  file: File
+  itemId: string
+  teamId: string
+  playerId: string
+  lookup: () => Promise<{ error: unknown; photoPath: string | null }>
+  uploadNew: (path: string, file: File) => Promise<StorageResult>
+  saveRow: (row: {
+    fk_item_id: string
+    fk_team_id: string
+    fk_player_id: string
+    fk_last_judge_id: null
+    photo_path: string
+    submission_status: typeof STATUS.submitted
+    last_modified: string
+  }) => Promise<{ error: unknown; previousPath?: string | null }>
+  removeFile: (path: string) => Promise<StorageResult>
+  refresh: () => Promise<void>
+  notify: (message: string) => void
+}
+
+async function finishSavedVideo(
+  input: SaveTeamVideoInput,
+  path: string,
+  previousPath: string | null,
+): Promise<string | null> {
+  try {
+    await input.refresh()
+  } catch (refreshErr) {
+    logFailure('Could not refresh photos after video upload', refreshErr)
+    input.notify(PHOTOS_ERR)
+  }
+  if (previousPath && previousPath !== path) {
+    try {
+      const removed = await input.removeFile(previousPath)
+      if (removed.error) {
+        logFailure('Could not remove the previous file', removed.error)
+        input.notify(OLD_FILE_ERR)
+      }
+    } catch (removeErr) {
+      logFailure('Could not remove the previous file', removeErr)
+      input.notify(OLD_FILE_ERR)
+    }
+  }
+  return null
+}
+
+async function settleVideoUpload(
+  input: SaveTeamVideoInput,
+  uploadedPath: string,
+  uncertain: boolean,
+): Promise<string | null> {
+  let check: { error: unknown; photoPath: string | null }
+  try {
+    check = await input.lookup()
+  } catch (lookupErr) {
+    logFailure('Could not check whether the video was saved', lookupErr)
+    return uncertain ? CONNECTION_UNSURE : VIDEO_UPLOAD_ERR
+  }
+  if (check.error) {
+    logFailure('Could not check whether the video was saved', check.error)
+    return uncertain ? CONNECTION_UNSURE : VIDEO_UPLOAD_ERR
+  }
+  if (check.photoPath === uploadedPath) return finishSavedVideo(input, uploadedPath, null)
+  try {
+    const removed = await input.removeFile(uploadedPath)
+    if (removed.error) logFailure('Could not remove uncommitted video', removed.error)
+  } catch (cleanupErr) {
+    logFailure('Could not remove uncommitted video', cleanupErr)
+  }
+  return VIDEO_UPLOAD_ERR
+}
+
+/** Uploads a team video. No shrink. Deletes the previous file only after the database names it. */
+export async function saveTeamVideo(input: SaveTeamVideoInput): Promise<string | null> {
+  let uploadedPath: string | null = null
+  try {
+    const typeError = videoTypeError(input.file.type)
+    if (typeError) return typeError
+    const ext = videoExtension(input.file)
+    if (!ext) return UNREADABLE_VIDEO
+    const existing = await input.lookup()
+    if (existing.error) {
+      logFailure('Could not look up the current submission', existing.error)
+      const message = String((existing.error as { message?: unknown }).message ?? '')
+      if (message.includes(PHOTO_ACCEPTED)) return PHOTO_ACCEPTED
+      return LOOKUP_ERR
+    }
+    const path = `${input.teamId}/${input.itemId}-${Date.now()}.${ext}`
+    const up = await input.uploadNew(path, input.file)
+    if (up.error) {
+      logFailure('Video storage upload failed', up.error)
+      return VIDEO_UPLOAD_ERR
+    }
+    uploadedPath = path
+    const saved = await input.saveRow({
+      fk_item_id: input.itemId,
+      fk_team_id: input.teamId,
+      fk_player_id: input.playerId,
+      fk_last_judge_id: null,
+      photo_path: path,
+      submission_status: STATUS.submitted,
+      last_modified: new Date().toISOString(),
+    })
+    if (saved.error) {
+      logFailure('Video record update failed', saved.error)
+      const settled = await settleVideoUpload(input, path, isUncertainFailure(saved.error))
+      if (settled == null) return null
+      return submissionsClosedMessage(saved.error) ?? settled
+    }
+    return finishSavedVideo(input, path, saved.previousPath ?? null)
+  } catch (e) {
+    logFailure('Video upload failed', e)
+    if (!uploadedPath) return submissionsClosedMessage(e) ?? VIDEO_UPLOAD_ERR
+    const settled = await settleVideoUpload(input, uploadedPath, true)
+    if (settled == null) return null
+    return submissionsClosedMessage(e) ?? settled
+  }
+}
+
+type CheckOffInput = {
+  itemId: string
+  teamId: string
+  playerId: string
+  lookup: () => Promise<{ error: unknown; photoPath: string | null }>
+  saveRow: () => Promise<{ error: unknown; previousPath?: string | null }>
+  removeFile: (path: string) => Promise<StorageResult>
+  refresh: () => Promise<void>
+  notify: (message: string) => void
+}
+
+/**
+ * Marks an item complete without a file. Deletes a previous file only after the
+ * database names it. A failed checkoff never deletes the previous file.
+ */
+export async function checkOffTeamItem(input: CheckOffInput): Promise<string | null> {
+  try {
+    const existing = await input.lookup()
+    if (existing.error) {
+      logFailure('Could not look up the current submission', existing.error)
+      const message = String((existing.error as { message?: unknown }).message ?? '')
+      if (message.includes(PHOTO_ACCEPTED)) return PHOTO_ACCEPTED
+      return LOOKUP_ERR
+    }
+    const saved = await input.saveRow()
+    if (saved.error) {
+      logFailure('Checkoff record update failed', saved.error)
+      return submissionsClosedMessage(saved.error)
+        ?? (isPermissionFailure(saved.error) ? PERMISSION_ERR : CHECKOFF_ERR)
+    }
+    try {
+      await input.refresh()
+    } catch (refreshErr) {
+      logFailure('Could not refresh after checkoff', refreshErr)
+      input.notify(PHOTOS_ERR)
+    }
+    const previousPath = saved.previousPath ?? null
+    if (previousPath) {
+      try {
+        const removed = await input.removeFile(previousPath)
+        if (removed.error) {
+          logFailure('Could not remove the previous file after checkoff', removed.error)
+          input.notify(OLD_FILE_ERR)
+        }
+      } catch (removeErr) {
+        logFailure('Could not remove the previous file after checkoff', removeErr)
+        input.notify(OLD_FILE_ERR)
+      }
+    }
+    return null
+  } catch (e) {
+    logFailure('Checkoff failed', e)
+    return submissionsClosedMessage(e) ?? CHECKOFF_ERR
+  }
+}
+
 type DeleteTeamPhotoInput = {
   submissionId: string
   photoPath: string | null
@@ -442,7 +653,7 @@ export function useHunt() {
   const [judgeId, setJudgeId] = useState<string | null>(null)
   const [items, setItems] = useState<Item[]>([])
   const [subs, setSubs] = useState<SubmissionWithRefs[]>([])
-  const [busy, setBusy] = useState<Record<string, 'upload' | 'delete'>>({})
+  const [busy, setBusy] = useState<Record<string, BusyKind>>({})
   const [reviewing, setReviewing] = useState<Record<string, true>>({})
   const [err, setErr] = useState('')
   const [clock, setClock] = useState<StoredClock | null>(null)
@@ -670,11 +881,32 @@ export function useHunt() {
     }
   }
 
+  const lookupSubmission = async (itemId: string, teamId: string) => {
+    const existing = await sb
+      .from('submissions')
+      .select('photo_path, submission_status')
+      .eq('fk_item_id', itemId)
+      .eq('fk_team_id', teamId)
+      .maybeSingle()
+    if (existing.data?.submission_status === STATUS.accepted) {
+      return { error: { code: '23514', message: PHOTO_ACCEPTED }, photoPath: existing.data.photo_path ?? null }
+    }
+    return { error: existing.error, photoPath: existing.data?.photo_path ?? null }
+  }
+
+  const removeStoredPath = async (path: string) => {
+    const removed = await sb.storage.from(storageBucketForPath(path)).remove([path])
+    return { error: removed.error }
+  }
+
   /** Returns an error message, or null on success. */
   const upload = async (item: Item, file: File): Promise<string | null> => {
     const teamId = me?.fk_team_id
     if (!me || !teamId) return 'Join a team first'
     if (!photosOpen) return SUBMISSIONS_CLOSED
+    if (!allowsPhoto(item.item_type)) {
+      return item.item_type === 'IRL' ? ITEM_NEEDS_CHECKOFF : ITEM_NEEDS_VIDEO
+    }
     const current = subs.find((s) => s.fk_item_id === item.item_id && s.fk_team_id === teamId)
     if (current?.submission_status === STATUS.accepted) return PHOTO_ACCEPTED
     const sizeError = photoSizeError(file.size)
@@ -684,18 +916,7 @@ export function useHunt() {
       itemId: item.item_id,
       teamId,
       playerId: me.player_id,
-      lookup: async () => {
-        const existing = await sb
-          .from('submissions')
-          .select('photo_path, submission_status')
-          .eq('fk_item_id', item.item_id)
-          .eq('fk_team_id', teamId)
-          .maybeSingle()
-        if (existing.data?.submission_status === STATUS.accepted) {
-          return { error: { code: '23514', message: PHOTO_ACCEPTED }, photoPath: existing.data.photo_path ?? null }
-        }
-        return { error: existing.error, photoPath: existing.data?.photo_path ?? null }
-      },
+      lookup: () => lookupSubmission(item.item_id, teamId),
       uploadNew: async (path, blob) => {
         const up = await sb.storage.from('photos').upload(path, blob, { contentType: 'image/jpeg' })
         return { error: up.error }
@@ -709,10 +930,73 @@ export function useHunt() {
         })
         return { error, previousPath: typeof data === 'string' && data ? data : null }
       },
-      removeFile: async (path) => {
-        const removed = await sb.storage.from('photos').remove([path])
-        return { error: removed.error }
+      removeFile: removeStoredPath,
+      refresh: async () => { await loadSubs() },
+      notify: setErr,
+    }))
+  }
+
+  /** Returns an error message, or null on success. */
+  const uploadVideo = async (item: Item, file: File): Promise<string | null> => {
+    const teamId = me?.fk_team_id
+    if (!me || !teamId) return 'Join a team first'
+    if (!photosOpen) return SUBMISSIONS_CLOSED
+    if (!allowsVideo(item.item_type)) {
+      return item.item_type === 'IRL' ? ITEM_NEEDS_CHECKOFF : ITEM_NEEDS_PHOTO
+    }
+    const current = subs.find((s) => s.fk_item_id === item.item_id && s.fk_team_id === teamId)
+    if (current?.submission_status === STATUS.accepted) return PHOTO_ACCEPTED
+    const sizeError = videoSizeError(file.size)
+    if (sizeError) return sizeError
+    const typeError = videoTypeError(file.type)
+    if (typeError) return typeError
+    return withItemBusy(setBusy, item.item_id, 'upload', () => saveTeamVideo({
+      file,
+      itemId: item.item_id,
+      teamId,
+      playerId: me.player_id,
+      lookup: () => lookupSubmission(item.item_id, teamId),
+      uploadNew: async (path, video) => {
+        const up = await sb.storage.from('videos').upload(path, video, { contentType: video.type })
+        return { error: up.error }
       },
+      saveRow: async (row) => {
+        const { data, error } = await sb.rpc('replace_team_photo', {
+          p_item_id: row.fk_item_id,
+          p_team_id: row.fk_team_id,
+          p_player_id: row.fk_player_id,
+          p_photo_path: row.photo_path,
+        })
+        return { error, previousPath: typeof data === 'string' && data ? data : null }
+      },
+      removeFile: removeStoredPath,
+      refresh: async () => { await loadSubs() },
+      notify: setErr,
+    }))
+  }
+
+  /** Marks an IRL / Any item complete without uploading a file. */
+  const checkOff = async (item: Item): Promise<string | null> => {
+    const teamId = me?.fk_team_id
+    if (!me || !teamId) return 'Join a team first'
+    if (!photosOpen) return SUBMISSIONS_CLOSED
+    if (!allowsCheckoff(item.item_type)) return ITEM_NEEDS_FILE
+    const current = subs.find((s) => s.fk_item_id === item.item_id && s.fk_team_id === teamId)
+    if (current?.submission_status === STATUS.accepted) return PHOTO_ACCEPTED
+    return withItemBusy(setBusy, item.item_id, 'checkoff', () => checkOffTeamItem({
+      itemId: item.item_id,
+      teamId,
+      playerId: me.player_id,
+      lookup: () => lookupSubmission(item.item_id, teamId),
+      saveRow: async () => {
+        const { data, error } = await sb.rpc('check_off_team_item', {
+          p_item_id: item.item_id,
+          p_team_id: teamId,
+          p_player_id: me.player_id,
+        })
+        return { error, previousPath: typeof data === 'string' && data ? data : null }
+      },
+      removeFile: removeStoredPath,
       refresh: async () => { await loadSubs() },
       notify: setErr,
     }))
@@ -742,10 +1026,7 @@ export function useHunt() {
           .maybeSingle()
         return { error, row: data }
       },
-      removeFile: async (path) => {
-        const removed = await sb.storage.from('photos').remove([path])
-        return { error: removed.error }
-      },
+      removeFile: removeStoredPath,
       refresh: async () => { await loadSubs() },
       notify: setErr,
     })
@@ -919,6 +1200,8 @@ export function useHunt() {
     leave,
     judgeLogin,
     upload,
+    uploadVideo,
+    checkOff,
     removePhoto,
     review,
     saveHuntTiming,

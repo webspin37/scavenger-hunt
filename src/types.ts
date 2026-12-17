@@ -12,9 +12,70 @@ export const STATUS = {
   rejected: 'Rejected',
 } as const satisfies Record<string, SubmissionStatus>
 
+/** Values of the item_type enum. */
+export type ItemType = Enums<'item_type'>
+export const ITEM_TYPE = {
+  irl: 'IRL',
+  photo: 'Photo',
+  video: 'Video',
+  any: 'Any',
+} as const satisfies Record<string, ItemType>
+
+export const ITEM_TYPE_ORDER = [
+  ITEM_TYPE.irl,
+  ITEM_TYPE.photo,
+  ITEM_TYPE.video,
+  ITEM_TYPE.any,
+] as const satisfies readonly ItemType[]
+
 /** Which submissions earn points. Change this one line if only accepted photos should count. */
 export const countsForScore = (s: Pick<Submission, 'submission_status'>) =>
   s.submission_status === STATUS.submitted || s.submission_status === STATUS.accepted
+
+export type ScoreBuckets = Record<ItemType, number> & { total: number; n: number }
+
+export function emptyScoreBuckets(): ScoreBuckets {
+  return {
+    [ITEM_TYPE.irl]: 0,
+    [ITEM_TYPE.photo]: 0,
+    [ITEM_TYPE.video]: 0,
+    [ITEM_TYPE.any]: 0,
+    total: 0,
+    n: 0,
+  }
+}
+
+/** Adds one scoring submission into buckets keyed by the item's category. */
+export function addScorePoints(buckets: ScoreBuckets, item: Pick<Item, 'item_type' | 'item_points'>): void {
+  buckets[item.item_type] += item.item_points
+  buckets.total += item.item_points
+  buckets.n += 1
+}
+
+/** How a submission was completed, inferred from the stored path. */
+export type MediaKind = 'checkoff' | 'photo' | 'video'
+
+export function mediaKind(photoPath: string | null | undefined): MediaKind {
+  if (!photoPath) return 'checkoff'
+  // Photos are always .jpg from shrink. Videos keep their original extension.
+  const lower = photoPath.toLowerCase()
+  if (lower.endsWith('.mp4') || lower.endsWith('.webm') || lower.endsWith('.mov') || lower.endsWith('.qt')) {
+    return 'video'
+  }
+  return 'photo'
+}
+
+export function allowsCheckoff(itemType: ItemType): boolean {
+  return itemType === ITEM_TYPE.irl || itemType === ITEM_TYPE.any
+}
+
+export function allowsPhoto(itemType: ItemType): boolean {
+  return itemType === ITEM_TYPE.photo || itemType === ITEM_TYPE.any
+}
+
+export function allowsVideo(itemType: ItemType): boolean {
+  return itemType === ITEM_TYPE.video || itemType === ITEM_TYPE.any
+}
 
 // Table rows come from the generated database types.
 export type Team = Tables<'teams'>

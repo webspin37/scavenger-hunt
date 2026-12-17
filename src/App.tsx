@@ -12,13 +12,36 @@ import {
   SUBMISSIONS_CLOSED,
   type HuntDurations,
 } from "./hunt-clock";
-import { CONNECTION_UNSURE, HUNT_ALREADY_STARTED, TIMING_CONFLICT, useHunt } from "./use-hunt";
-import { photoUrl } from "./supabase";
-import { STATUS, countsForScore } from "./types";
+import {
+  CONNECTION_UNSURE,
+  HUNT_ALREADY_STARTED,
+  TIMING_CONFLICT,
+  VIDEO_MIME_TYPES,
+  useHunt,
+  type BusyKind,
+} from "./use-hunt";
+import { mediaUrl } from "./supabase";
+import {
+  ITEM_TYPE_ORDER,
+  STATUS,
+  addScorePoints,
+  allowsCheckoff,
+  allowsPhoto,
+  allowsVideo,
+  countsForScore,
+  emptyScoreBuckets,
+  mediaKind,
+} from "./types";
 import type { Item, PlayerWithTeam, SubmissionStatus, SubmissionWithRefs } from "./types";
 import "./style.css";
 
 type Tab = "hunt" | "gallery" | "scores";
+
+const VIDEO_ACCEPT = VIDEO_MIME_TYPES.join(",");
+
+function scoreBreakdown(buckets: ReturnType<typeof emptyScoreBuckets>): string {
+  return ITEM_TYPE_ORDER.map((k) => `${k} ${buckets[k]}`).join(" · ");
+}
 
 function JoinScreen({
   err,
@@ -140,14 +163,18 @@ function HuntTab({
   busy,
   photosOpen,
   onFile,
+  onVideo,
+  onCheckOff,
   onDelete,
 }: {
   items: Item[];
   subs: SubmissionWithRefs[];
   me: PlayerWithTeam;
-  busy: Record<string, "upload" | "delete">;
+  busy: Record<string, BusyKind>;
   photosOpen: boolean;
   onFile: (i: Item, file: File) => void;
+  onVideo: (i: Item, file: File) => void;
+  onCheckOff: (i: Item) => void;
   onDelete: (s: SubmissionWithRefs) => void;
 }) {
   const mine = new Map(
@@ -155,85 +182,175 @@ function HuntTab({
       .filter((s) => s.fk_team_id === me.fk_team_id)
       .map((s) => [s.fk_item_id, s]),
   );
-  const found = items.filter((i) => {
+  const buckets = emptyScoreBuckets();
+  for (const i of items) {
     const s = mine.get(i.item_id);
-    return !!s && countsForScore(s);
-  });
-  const total = found.reduce((a, i) => a + i.item_points, 0);
+    if (s && countsForScore(s)) addScorePoints(buckets, i);
+  }
   return (
     <>
       <p className="note">
-        {found.length} of {items.length} found · {total} points
+        {buckets.n} of {items.length} found · {buckets.total} points
       </p>
+      <p className="note score-cats">{scoreBreakdown(buckets)}</p>
       {items.map((i) => {
         const s = mine.get(i.item_id);
         const ok = !!s && countsForScore(s);
         const accepted = s?.submission_status === STATUS.accepted;
         const canReplace = !!s && !accepted;
-        const uploadedBy = s?.photo_path
-          ? s.players?.player_name ||
-            (s.fk_player_id === me.player_id ? me.player_name : "")
-          : "";
+        const kind = mediaKind(s?.photo_path);
+        const media = mediaUrl(s?.photo_path);
+        const uploadedBy =
+          s && (kind !== "checkoff" || s.submission_status)
+            ? s.players?.player_name ||
+              (s.fk_player_id === me.player_id ? me.player_name : "")
+            : "";
+        const itemBusy = busy[i.item_id];
+        const closed = !photosOpen;
+        const showCheckoff = allowsCheckoff(i.item_type) && !accepted;
+        const showPhoto = allowsPhoto(i.item_type) && !accepted;
+        const showVideo = allowsVideo(i.item_type) && !accepted;
+        const rejectLabel =
+          kind === "checkoff"
+            ? "A judge rejected this checkoff. Try again."
+            : kind === "video"
+              ? "A judge rejected this video. Try again."
+              : "A judge rejected this photo. Try again.";
         return (
           <div key={i.item_id} className={"item" + (ok ? " done" : "")}>
             <div className="badge">{ok ? "✓" : i.item_points}</div>
             <div className="t">
               <div className="name">{i.item_name}</div>
               <div className="note">
-                {i.item_points} points
+                {i.item_points} points · {i.item_type}
                 {uploadedBy ? ` · by ${uploadedBy}` : ""}
                 {accepted ? " · Accepted" : ""}
+                {ok && kind === "checkoff" ? " · Checked off" : ""}
               </div>
               {s?.submission_status === STATUS.rejected && (
-                <div className="bad">A judge rejected this photo. Try again.
-                </div>
+                <div className="bad">{rejectLabel}</div>
               )}
             </div>
-            {s?.photo_path && (
+            {kind === "photo" && media && (
               <div className="thumb-wrap">
-                <img className="thumb" src={photoUrl(s.photo_path)} alt="" />
+                <img className="thumb" src={media} alt="" />
                 {!accepted && (
                   <DeletePhotoButton
                     label={`Delete photo for ${i.item_name}`}
-                    disabled={!!busy[i.item_id] || !photosOpen}
-                    onClick={() => onDelete(s)}
+                    disabled={!!itemBusy || closed}
+                    onClick={() => onDelete(s!)}
                   />
                 )}
               </div>
             )}
-            {!accepted && (
-              <label
-                className={
-                  "file" +
-                  (s ? " alt sm" : "") +
-                  (busy[i.item_id] || !photosOpen ? " is-busy" : "")
-                }
+            {kind === "video" && media && (
+              <div className="thumb-wrap is-video">
+                <video className="thumb" src={media} muted playsInline />
+                {!accepted && (
+                  <DeletePhotoButton
+                    label={`Delete video for ${i.item_name}`}
+                    disabled={!!itemBusy || closed}
+                    onClick={() => onDelete(s!)}
+                  />
+                )}
+              </div>
+            )}
+            {kind === "checkoff" && s && !accepted && (
+              <button
+                type="button"
+                className="alt sm"
+                disabled={!!itemBusy || closed}
+                aria-label={`Remove checkoff for ${i.item_name}`}
+                onClick={() => onDelete(s)}
               >
-                {busy[i.item_id] === "delete"
-                  ? "Deleting…"
-                  : busy[i.item_id]
-                    ? "Uploading…"
-                    : !photosOpen
-                      ? "Closed"
-                      : canReplace
-                        ? "Replace"
-                        : "Add photo"}
-                <input
-                  type="file"
-                  accept="image/*"
-                  aria-label={
-                    canReplace
-                      ? `Replace photo for ${i.item_name}`
-                      : `Add photo for ${i.item_name}`
-                  }
-                  disabled={!!busy[i.item_id] || !photosOpen}
-                  onChange={(e) => {
-                    const file = e.currentTarget.files?.[0];
-                    e.currentTarget.value = "";
-                    if (file) onFile(i, file);
-                  }}
-                />
-              </label>
+                {itemBusy === "delete" ? "Removing…" : "Undo"}
+              </button>
+            )}
+            {!accepted && (
+              <div className="item-actions">
+                {showCheckoff && (
+                  <button
+                    type="button"
+                    className={"sm" + (s && kind !== "checkoff" ? " alt" : "")}
+                    disabled={!!itemBusy || closed}
+                    onClick={() => onCheckOff(i)}
+                  >
+                    {itemBusy === "checkoff"
+                      ? "Saving…"
+                      : closed
+                        ? "Closed"
+                        : "Mark complete"}
+                  </button>
+                )}
+                {showPhoto && (
+                  <label
+                    className={
+                      "file sm" +
+                      (s ? " alt" : "") +
+                      (itemBusy || closed ? " is-busy" : "")
+                    }
+                  >
+                    {itemBusy === "delete"
+                      ? "Deleting…"
+                      : itemBusy === "upload"
+                        ? "Uploading…"
+                        : closed
+                          ? "Closed"
+                          : canReplace && kind === "photo"
+                            ? "Replace"
+                            : "Add photo"}
+                    <input
+                      type="file"
+                      accept="image/*"
+                      aria-label={
+                        canReplace && kind === "photo"
+                          ? `Replace photo for ${i.item_name}`
+                          : `Add photo for ${i.item_name}`
+                      }
+                      disabled={!!itemBusy || closed}
+                      onChange={(e) => {
+                        const file = e.currentTarget.files?.[0];
+                        e.currentTarget.value = "";
+                        if (file) onFile(i, file);
+                      }}
+                    />
+                  </label>
+                )}
+                {showVideo && (
+                  <label
+                    className={
+                      "file sm" +
+                      (s ? " alt" : "") +
+                      (itemBusy || closed ? " is-busy" : "")
+                    }
+                  >
+                    {itemBusy === "delete"
+                      ? "Deleting…"
+                      : itemBusy === "upload"
+                        ? "Uploading…"
+                        : closed
+                          ? "Closed"
+                          : canReplace && kind === "video"
+                            ? "Replace"
+                            : "Add video"}
+                    <input
+                      type="file"
+                      accept={VIDEO_ACCEPT}
+                      aria-label={
+                        canReplace && kind === "video"
+                          ? `Replace video for ${i.item_name}`
+                          : `Add video for ${i.item_name}`
+                      }
+                      disabled={!!itemBusy || closed}
+                      onChange={(e) => {
+                        const file = e.currentTarget.files?.[0];
+                        e.currentTarget.value = "";
+                        if (file) onVideo(i, file);
+                      }}
+                    />
+                  </label>
+                )}
+              </div>
             )}
           </div>
         );
@@ -257,48 +374,69 @@ function GalleryTab({
   subs: SubmissionWithRefs[];
   me: PlayerWithTeam | null;
   judge: boolean;
-  busy: Record<string, "upload" | "delete">;
+  busy: Record<string, BusyKind>;
   reviewing: Record<string, true>;
   photosOpen: boolean;
   onReview: (s: SubmissionWithRefs, status: SubmissionStatus) => void;
   onDelete: (s: SubmissionWithRefs) => void;
 }) {
-  const shown = subs.filter(
-    (s): s is SubmissionWithRefs & { photo_path: string } => !!s.photo_path,
-  );
-  if (!shown.length)
-    return <p className="msg">No photos yet. The first one sets the pace.</p>;
+  if (!subs.length)
+    return <p className="msg">No submissions yet. The first one sets the pace.</p>;
   return (
     <>
-      {shown.map((s) => {
+      {subs.map((s) => {
         const item = s.fk_item_id ? itemsById.get(s.fk_item_id) : undefined;
         const rejected = s.submission_status === STATUS.rejected;
         const reviewBusy = Object.keys(reviewing).length > 0;
+        const kind = mediaKind(s.photo_path);
+        const media = mediaUrl(s.photo_path);
+        const canDelete =
+          !!me &&
+          s.fk_team_id === me.fk_team_id &&
+          s.submission_status !== STATUS.accepted;
         return (
           <div
             key={s.submission_id}
-            className={"shot" + (rejected ? " rej" : "")}
+            className={"shot" + (rejected ? " rej" : "") + (kind === "checkoff" ? " is-checkoff" : "")}
           >
-            <div className="shot-photo">
-              <img
-                src={photoUrl(s.photo_path)}
-                alt={item?.item_name ?? "Photo"}
-                loading="lazy"
-              />
-              {me && s.fk_team_id === me.fk_team_id && s.submission_status !== STATUS.accepted && (
-                <DeletePhotoButton
-                  label={`Delete photo for ${item?.item_name ?? "this item"}`}
-                  disabled={(s.fk_item_id ? !!busy[s.fk_item_id] : false) || !photosOpen}
-                  onClick={() => onDelete(s)}
+            {kind === "photo" && media && (
+              <div className="shot-photo">
+                <img
+                  src={media}
+                  alt={item?.item_name ?? "Photo"}
+                  loading="lazy"
                 />
-              )}
-            </div>
+                {canDelete && (
+                  <DeletePhotoButton
+                    label={`Delete photo for ${item?.item_name ?? "this item"}`}
+                    disabled={(s.fk_item_id ? !!busy[s.fk_item_id] : false) || !photosOpen}
+                    onClick={() => onDelete(s)}
+                  />
+                )}
+              </div>
+            )}
+            {kind === "video" && media && (
+              <div className="shot-photo">
+                <video src={media} controls playsInline preload="metadata" />
+                {canDelete && (
+                  <DeletePhotoButton
+                    label={`Delete video for ${item?.item_name ?? "this item"}`}
+                    disabled={(s.fk_item_id ? !!busy[s.fk_item_id] : false) || !photosOpen}
+                    onClick={() => onDelete(s)}
+                  />
+                )}
+              </div>
+            )}
+            {kind === "checkoff" && (
+              <div className="shot-checkoff">Checked off</div>
+            )}
             <div className="m">
               <div>
                 <div className="name">{item?.item_name ?? "Item"}</div>
                 <div className="note">
                   {s.teams?.team_name ?? "Team"}, {item?.item_points ?? 0}{" "}
                   points
+                  {item ? ` · ${item.item_type}` : ""}
                   {s.players?.player_name
                     ? ` · by ${s.players.player_name}`
                     : ""}
@@ -308,28 +446,40 @@ function GalleryTab({
                   <div className="note">Accepted</div>
                 )}
               </div>
-              {judge && (
-                <div>
-                  {s.submission_status !== STATUS.accepted && (
-                    <button
-                      className="alt sm"
-                      disabled={reviewBusy}
-                      onClick={() => onReview(s, STATUS.accepted)}
-                    >
-                      Approve
-                    </button>
-                  )}{" "}
-                  {!rejected && (
-                    <button
-                      className="alt sm"
-                      disabled={reviewBusy}
-                      onClick={() => onReview(s, STATUS.rejected)}
-                    >
-                      Reject
-                    </button>
-                  )}
-                </div>
-              )}
+              <div className="gallery-actions">
+                {canDelete && kind === "checkoff" && (
+                  <button
+                    type="button"
+                    className="alt sm"
+                    disabled={(s.fk_item_id ? !!busy[s.fk_item_id] : false) || !photosOpen}
+                    onClick={() => onDelete(s)}
+                  >
+                    Undo
+                  </button>
+                )}
+                {judge && (
+                  <div>
+                    {s.submission_status !== STATUS.accepted && (
+                      <button
+                        className="alt sm"
+                        disabled={reviewBusy}
+                        onClick={() => onReview(s, STATUS.accepted)}
+                      >
+                        Approve
+                      </button>
+                    )}{" "}
+                    {!rejected && (
+                      <button
+                        className="alt sm"
+                        disabled={reviewBusy}
+                        onClick={() => onReview(s, STATUS.rejected)}
+                      >
+                        Reject
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         );
@@ -394,7 +544,7 @@ function ScoresTab({
   subs: SubmissionWithRefs[];
 }) {
   const rows = useMemo(() => {
-    const t = new Map<string, { name: string; pts: number; n: number }>();
+    const t = new Map<string, { name: string; buckets: ReturnType<typeof emptyScoreBuckets> }>();
     for (const s of subs) {
       if (!s.fk_item_id) continue;
       const item = itemsById.get(s.fk_item_id);
@@ -402,18 +552,14 @@ function ScoresTab({
       const teamId = s.fk_team_id ?? "";
       const r = t.get(teamId) ?? {
         name: s.teams?.team_name ?? "Team",
-        pts: 0,
-        n: 0,
+        buckets: emptyScoreBuckets(),
       };
-      if (countsForScore(s)) {
-        r.pts += item.item_points;
-        r.n++;
-      }
+      if (countsForScore(s)) addScorePoints(r.buckets, item);
       t.set(teamId, r);
     }
     return [...t.entries()]
-      .map(([id, r]) => ({ id, ...r }))
-      .sort((a, b) => b.pts - a.pts);
+      .map(([id, r]) => ({ id, name: r.name, ...r.buckets }))
+      .sort((a, b) => b.total - a.total);
   }, [itemsById, subs]);
   if (!rows.length) return <p className="msg">No scores yet.</p>;
   return (
@@ -424,8 +570,9 @@ function ScoresTab({
           <div className="t">
             <div className="name">{r.name}</div>
             <div className="note">{r.n} items</div>
+            <div className="note score-cats">{scoreBreakdown(r)}</div>
           </div>
-          <div className="pts">{r.pts}</div>
+          <div className="pts">{r.total}</div>
         </div>
       ))}
     </>
@@ -704,6 +851,28 @@ function App(): ReactNode {
     );
   };
 
+  const onVideo = (item: Item, file: File) => {
+    void h.uploadVideo(item, file).then(
+      (e) => {
+        if (!e) setToast(`Video sent for “${item.item_name}”`);
+        else if (e === CONNECTION_UNSURE || e === SUBMISSIONS_CLOSED) setToast(e);
+        else setToast("Upload failed: " + e);
+      },
+      () => setToast("Upload failed: Couldn’t save that video. Try again."),
+    );
+  };
+
+  const onCheckOff = (item: Item) => {
+    void h.checkOff(item).then(
+      (e) => {
+        if (!e) setToast(`Marked complete: “${item.item_name}”`);
+        else if (e === CONNECTION_UNSURE || e === SUBMISSIONS_CLOSED) setToast(e);
+        else setToast(e);
+      },
+      () => setToast("Couldn’t mark that item complete. Try again."),
+    );
+  };
+
   const onDelete = (s: SubmissionWithRefs) => setPendingDelete(s);
 
   const confirmDelete = () => {
@@ -711,11 +880,13 @@ function App(): ReactNode {
     if (!s) return;
     setPendingDelete(null);
     const item = s.fk_item_id ? itemsById.get(s.fk_item_id) : undefined;
+    const kind = mediaKind(s.photo_path);
+    const noun = kind === "video" ? "Video" : kind === "checkoff" ? "Checkoff" : "Photo";
     void h.removePhoto(s).then(
       (e) => {
-        setToast(e ?? `Photo removed${item ? ` for “${item.item_name}”` : ""}`);
+        setToast(e ?? `${noun} removed${item ? ` for “${item.item_name}”` : ""}`);
       },
-      () => setToast("Couldn’t delete that photo. Try again."),
+      () => setToast(`Couldn’t delete that ${noun.toLowerCase()}. Try again.`),
     );
   };
 
@@ -873,6 +1044,8 @@ function App(): ReactNode {
             busy={h.busy}
             photosOpen={h.huntClock.open}
             onFile={onFile}
+            onVideo={onVideo}
+            onCheckOff={onCheckOff}
             onDelete={onDelete}
           />
         )}
@@ -896,7 +1069,13 @@ function App(): ReactNode {
       {toast && <div id="toast">{toast}</div>}
       {pendingDelete && (
         <Dialog
-          title="Delete this photo?"
+          title={
+            mediaKind(pendingDelete.photo_path) === "checkoff"
+              ? "Undo this checkoff?"
+              : mediaKind(pendingDelete.photo_path) === "video"
+                ? "Delete this video?"
+                : "Delete this photo?"
+          }
           onClose={() => setPendingDelete(null)}
           actions={
             <>
@@ -908,16 +1087,20 @@ function App(): ReactNode {
                 Cancel
               </button>
               <button type="button" className="danger" onClick={confirmDelete} disabled={!h.huntClock.open}>
-                Delete
+                {mediaKind(pendingDelete.photo_path) === "checkoff" ? "Undo" : "Delete"}
               </button>
             </>
           }
         >
           <p>
-            {pendingName
-              ? `This removes the photo for ${pendingName}.`
-              : "This removes the photo."}{" "}
-            You can add another one later.
+            {mediaKind(pendingDelete.photo_path) === "checkoff"
+              ? pendingName
+                ? `This clears the checkoff for ${pendingName}.`
+                : "This clears the checkoff."
+              : pendingName
+                ? `This removes the ${mediaKind(pendingDelete.photo_path) === "video" ? "video" : "photo"} for ${pendingName}.`
+                : `This removes the ${mediaKind(pendingDelete.photo_path) === "video" ? "video" : "photo"}.`}{" "}
+            You can submit again later.
           </p>
         </Dialog>
       )}

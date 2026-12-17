@@ -1,6 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SUBMISSIONS_CLOSED } from './hunt-clock'
-import { STATUS } from './types'
+import {
+  ITEM_TYPE,
+  STATUS,
+  addScorePoints,
+  allowsCheckoff,
+  allowsPhoto,
+  allowsVideo,
+  countsForScore,
+  emptyScoreBuckets,
+  mediaKind,
+} from './types'
 import {
   CONFLICT_ACCEPTED,
   CONFLICT_CHANGED,
@@ -10,15 +20,21 @@ import {
   CONNECTION_UNSURE,
   JUDGES_ONLY,
   MAX_PHOTO_BYTES,
+  MAX_VIDEO_BYTES,
   PERMISSION_ERR,
   PHOTO_ACCEPTED,
+  checkOffTeamItem,
   claimAction,
   createLoadGate,
   deleteTeamPhoto,
   photoSizeError,
   reviewSubmission,
   saveTeamPhoto,
+  saveTeamVideo,
   shrink,
+  storageBucketForPath,
+  videoSizeError,
+  videoTypeError,
   withItemBusy,
 } from './use-hunt'
 
@@ -114,7 +130,7 @@ describe('shrink', () => {
 
 describe('withItemBusy', () => {
   it('clears the busy flag when the operation returns an error', async () => {
-    let busy: Record<string, 'upload' | 'delete'> = {}
+    let busy: Record<string, 'upload' | 'delete' | 'checkoff'> = {}
     const setBusy: Parameters<typeof withItemBusy>[0] = (update) => { busy = update(busy) }
     const result = await withItemBusy(setBusy, 'item-1', 'upload', async () => UPLOAD_ERR)
     expect(result).toBe(UPLOAD_ERR)
@@ -122,7 +138,7 @@ describe('withItemBusy', () => {
   })
 
   it('clears the busy flag when the operation throws', async () => {
-    let busy: Record<string, 'upload' | 'delete'> = {}
+    let busy: Record<string, 'upload' | 'delete' | 'checkoff'> = {}
     const setBusy: Parameters<typeof withItemBusy>[0] = (update) => { busy = update(busy) }
     await expect(withItemBusy(setBusy, 'item-1', 'delete', async () => {
       throw new Error('network down')
@@ -570,5 +586,194 @@ describe('photo reloads', () => {
     expect(claimAction(inflight, 'sub-1')).toBe(true)
     expect(claimAction(inflight, 'sub-1')).toBe(false)
     expect(claimAction(inflight, 'sub-2')).toBe(false)
+  })
+})
+
+describe('item type helpers', () => {
+  it('gates actions by item category', () => {
+    expect(allowsCheckoff(ITEM_TYPE.irl)).toBe(true)
+    expect(allowsCheckoff(ITEM_TYPE.any)).toBe(true)
+    expect(allowsCheckoff(ITEM_TYPE.photo)).toBe(false)
+    expect(allowsPhoto(ITEM_TYPE.photo)).toBe(true)
+    expect(allowsPhoto(ITEM_TYPE.irl)).toBe(false)
+    expect(allowsVideo(ITEM_TYPE.video)).toBe(true)
+    expect(allowsVideo(ITEM_TYPE.photo)).toBe(false)
+  })
+
+  it('infers media kind from the stored path', () => {
+    expect(mediaKind(null)).toBe('checkoff')
+    expect(mediaKind('team-1/item-1-1.jpg')).toBe('photo')
+    expect(mediaKind('team-1/item-1-1.mp4')).toBe('video')
+    expect(mediaKind('team-1/item-1-1.webm')).toBe('video')
+    expect(mediaKind('team-1/item-1-1.mov')).toBe('video')
+    expect(storageBucketForPath('team-1/a.jpg')).toBe('photos')
+    expect(storageBucketForPath('team-1/a.mp4')).toBe('videos')
+  })
+})
+
+describe('score buckets', () => {
+  it('groups points by item type and keeps Any in Any for every method', () => {
+    const buckets = emptyScoreBuckets()
+    addScorePoints(buckets, { item_type: ITEM_TYPE.irl, item_points: 3 })
+    addScorePoints(buckets, { item_type: ITEM_TYPE.photo, item_points: 5 })
+    addScorePoints(buckets, { item_type: ITEM_TYPE.video, item_points: 2 })
+    addScorePoints(buckets, { item_type: ITEM_TYPE.any, item_points: 4 })
+    addScorePoints(buckets, { item_type: ITEM_TYPE.any, item_points: 1 })
+    expect(buckets).toEqual({
+      IRL: 3,
+      Photo: 5,
+      Video: 2,
+      Any: 5,
+      total: 15,
+      n: 5,
+    })
+    expect(buckets.IRL + buckets.Photo + buckets.Video + buckets.Any).toBe(buckets.total)
+  })
+
+  it('excludes rejected rows from the score', () => {
+    expect(countsForScore({ submission_status: STATUS.rejected })).toBe(false)
+    expect(countsForScore({ submission_status: STATUS.submitted })).toBe(true)
+    expect(countsForScore({ submission_status: STATUS.accepted })).toBe(true)
+  })
+})
+
+describe('video size and type', () => {
+  it('allows a video at the 50 MB limit', () => {
+    expect(videoSizeError(MAX_VIDEO_BYTES)).toBeNull()
+  })
+
+  it('rejects a video one byte over 50 MB', () => {
+    expect(videoSizeError(MAX_VIDEO_BYTES + 1)).toBe('That video is too large. Choose one under 50 MB.')
+  })
+
+  it('rejects a non-video mime type', () => {
+    expect(videoTypeError('image/jpeg')).toBe('That file isn’t a video this phone can use')
+    expect(videoTypeError('video/mp4')).toBeNull()
+  })
+})
+
+describe('checkOffTeamItem', () => {
+  function checkInput(over: Partial<Parameters<typeof checkOffTeamItem>[0]> = {}) {
+    const calls: string[] = []
+    const notices: string[] = []
+    const input: Parameters<typeof checkOffTeamItem>[0] = {
+      itemId: 'item-1',
+      teamId: 'team-1',
+      playerId: 'player-1',
+      lookup: async () => {
+        calls.push('lookup')
+        return over.lookup ? over.lookup() : { error: null, photoPath: 'team-1/old.jpg' }
+      },
+      saveRow: async () => {
+        calls.push('save')
+        return over.saveRow ? over.saveRow() : { error: null, previousPath: 'team-1/old.jpg' }
+      },
+      removeFile: async (path) => {
+        calls.push(`remove:${path}`)
+        return { error: null }
+      },
+      refresh: async () => { calls.push('refresh') },
+      notify: (message) => { notices.push(message) },
+    }
+    return { input, calls, notices }
+  }
+
+  it('saves a checkoff without uploading a file and then removes the previous path', async () => {
+    const { input, calls } = checkInput()
+    expect(await checkOffTeamItem(input)).toBeNull()
+    expect(calls).toEqual(['lookup', 'save', 'refresh', 'remove:team-1/old.jpg'])
+  })
+
+  it('does not delete a previous file when the checkoff save fails', async () => {
+    const { input, calls } = checkInput({
+      saveRow: async () => ({ error: { message: 'Submissions are not open' }, previousPath: null }),
+    })
+    expect(await checkOffTeamItem(input)).toBe(SUBMISSIONS_CLOSED)
+    expect(calls).toEqual(['lookup', 'save'])
+  })
+
+  it('stops before save when the current submission was already accepted', async () => {
+    const { input, calls } = checkInput({
+      lookup: async () => ({ error: { code: '23514', message: PHOTO_ACCEPTED }, photoPath: null }),
+    })
+    expect(await checkOffTeamItem(input)).toBe(PHOTO_ACCEPTED)
+    expect(calls).toEqual(['lookup'])
+  })
+})
+
+describe('saveTeamVideo', () => {
+  const video = new File([new Uint8Array([1, 2, 3])], 'clip.mp4', { type: 'video/mp4' })
+
+  function videoInput(over: Partial<{
+    file: File
+    lookup: () => Promise<{ error: unknown; photoPath: string | null }>
+    saveRow: Parameters<typeof saveTeamVideo>[0]['saveRow']
+  }> = {}) {
+    const calls: string[] = []
+    const notices: string[] = []
+    const input: Parameters<typeof saveTeamVideo>[0] = {
+      file: over.file ?? video,
+      itemId: 'item-1',
+      teamId: 'team-1',
+      playerId: 'player-1',
+      lookup: async () => {
+        calls.push('lookup')
+        return over.lookup ? over.lookup() : { error: null, photoPath: 'team-1/old.jpg' }
+      },
+      uploadNew: async (path, file) => {
+        calls.push(`upload:${path}:${file.type}`)
+        return { error: null }
+      },
+      saveRow: async (row) => {
+        calls.push(`save:${row.photo_path}`)
+        return over.saveRow
+          ? over.saveRow(row)
+          : { error: null, previousPath: 'team-1/old.jpg' }
+      },
+      removeFile: async (path) => {
+        calls.push(`remove:${path}`)
+        return { error: null }
+      },
+      refresh: async () => { calls.push('refresh') },
+      notify: (message) => { notices.push(message) },
+    }
+    return { input, calls, notices }
+  }
+
+  it('uploads the original video without shrinking and deletes the previous file after save', async () => {
+    const { input, calls } = videoInput()
+    expect(await saveTeamVideo(input)).toBeNull()
+    expect(calls[0]).toBe('lookup')
+    expect(calls[1]).toMatch(/^upload:team-1\/item-1-\d+\.mp4:video\/mp4$/)
+    expect(calls[2]).toMatch(/^save:team-1\/item-1-\d+\.mp4$/)
+    expect(calls[3]).toBe('refresh')
+    expect(calls[4]).toBe('remove:team-1/old.jpg')
+  })
+
+  it('rejects a non-video file before lookup or upload', async () => {
+    const { input, calls } = videoInput({
+      file: new File([new Uint8Array([1])], 'nope.jpg', { type: 'image/jpeg' }),
+    })
+    expect(await saveTeamVideo(input)).toBe('That file isn’t a video this phone can use')
+    expect(calls).toEqual([])
+  })
+
+  it('removes only the new file when the submission window is closed', async () => {
+    let lookups = 0
+    const { input, calls } = videoInput({
+      lookup: async () => {
+        lookups += 1
+        return { error: null, photoPath: 'team-1/old.jpg' }
+      },
+      saveRow: async () => ({ error: { message: 'Submissions are not open' } }),
+    })
+    expect(await saveTeamVideo(input)).toBe(SUBMISSIONS_CLOSED)
+    expect(lookups).toBe(2)
+    expect(calls[0]).toBe('lookup')
+    expect(calls[1]).toMatch(/^upload:team-1\/item-1-\d+\.mp4:video\/mp4$/)
+    expect(calls[2]).toMatch(/^save:team-1\/item-1-\d+\.mp4$/)
+    expect(calls[3]).toBe('lookup')
+    expect(calls[4]).toMatch(/^remove:team-1\/item-1-\d+\.mp4$/)
+    expect(calls).not.toContain('remove:team-1/old.jpg')
   })
 })
