@@ -58,7 +58,7 @@ $$;
 revoke all on function public.replace_team_photo(uuid, uuid, uuid, text) from public, anon;
 grant execute on function public.replace_team_photo(uuid, uuid, uuid, text) to authenticated;
 
--- A player who can update their row still cannot mark it approved or rejected.
+-- A player who can update their row still cannot mark it accepted or rejected.
 create or replace function public.guard_submission_status()
 returns trigger
 language plpgsql
@@ -66,7 +66,7 @@ security invoker
 set search_path = public
 as $$
 begin
-  if new.submission_status in ('Approved', 'Rejected') and not public.is_judge() then
+  if new.submission_status in ('Accepted', 'Rejected') and not public.is_judge() then
     raise exception 'You no longer have permission to perform this action'
       using errcode = '42501';
   end if;

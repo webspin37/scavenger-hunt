@@ -19,6 +19,8 @@ export type Database = {
           active_minutes: number
           grace_minutes: number
           hunt_id: number
+          paused_at: string | null
+          paused_ms: number
           started_at: string | null
           strategy_minutes: number
         }
@@ -27,6 +29,8 @@ export type Database = {
           active_minutes?: number
           grace_minutes?: number
           hunt_id?: number
+          paused_at?: string | null
+          paused_ms?: number
           started_at?: string | null
           strategy_minutes?: number
         }
@@ -34,6 +38,8 @@ export type Database = {
           active_minutes?: number
           grace_minutes?: number
           hunt_id?: number
+          paused_at?: string | null
+          paused_ms?: number
           started_at?: string | null
           strategy_minutes?: number
         }
@@ -218,6 +224,8 @@ export type Database = {
         Returns: {
           active_minutes: number
           grace_minutes: number
+          paused_at: string | null
+          paused_ms: number
           server_now: string
           started_at: string | null
           strategy_minutes: number

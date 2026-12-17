@@ -2,12 +2,22 @@
 *{box-sizing:border-box}
 body{margin:0;background:var(--chalk);color:var(--ink);font:16px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;padding-bottom:env(safe-area-inset-bottom,0px)}
 h1,h2,.name{font-family:Rockwell,"Roboto Slab",Georgia,serif}
-header{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;background:var(--pine);color:var(--chalk);padding:calc(14px + env(safe-area-inset-top,0px)) 16px 12px}
-header h1{margin:0;font-size:22px}
-header p{margin:2px 0 0;font-size:14px;opacity:.85}
-.header-actions{display:flex;flex:none;align-items:flex-start;gap:4px}
-button.header-x{flex:none;width:40px;height:40px;margin:0;padding:0;border-radius:8px;background:transparent;color:var(--chalk);font:700 30px/1 system-ui,sans-serif;cursor:pointer}
-button.header-x:hover{background:rgb(255 255 255 / 14%)}
+.app-header{position:relative;display:flex;align-items:flex-start;justify-content:space-between;gap:12px;background:var(--pine);color:var(--chalk);padding:calc(14px + env(safe-area-inset-top,0px)) 16px 12px;min-height:64px;overflow:hidden;isolation:isolate}
+.app-header.has-progress{background:color-mix(in srgb,var(--header-fill) 24%,var(--ink));color:var(--chalk)}
+.app-header.has-progress::before{content:"";position:absolute;inset:0 auto 0 0;width:calc(var(--header-progress,0) * 100%);background:var(--header-fill);pointer-events:none;z-index:0;transition:width .2s linear}
+.app-header.is-over{background:var(--ink);color:var(--chalk)}
+.app-header.is-paused{box-shadow:inset 0 -4px 0 rgb(255 255 255 / 45%)}
+.app-header.is-paused .header-clock{opacity:.92;text-decoration:underline;text-decoration-style:dashed;text-underline-offset:6px}
+.app-header h1{margin:0;font-size:22px;color:inherit}
+.app-header .header-brand p{margin:2px 0 0;font-size:14px;opacity:.85;color:inherit}
+.header-brand{flex:1;min-width:0;max-width:calc(50% - 4.5rem);position:relative;z-index:1}
+.header-brand h1,.header-brand p{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.header-actions{display:flex;flex:none;align-items:flex-start;gap:4px;position:relative;z-index:1;margin-left:auto}
+.header-clock{position:absolute;left:50%;top:calc(50% + env(safe-area-inset-top,0px) / 2);transform:translate(-50%,-50%);margin:0;padding:0 8px;font:800 28px/1 Rockwell,"Roboto Slab",Georgia,serif;font-variant-numeric:tabular-nums;color:inherit;pointer-events:none;z-index:1;white-space:nowrap;text-shadow:0 1px 2px rgb(0 0 0 / 55%),0 0 1px rgb(0 0 0 / 45%)}
+button.header-x{flex:none;width:40px;height:40px;margin:0;padding:0;border-radius:8px;background:transparent;color:inherit;font:700 30px/1 system-ui,sans-serif;cursor:pointer}
+button.header-x:hover{background:color-mix(in srgb, currentColor 16%, transparent)}
+.join-clock{justify-content:center;align-items:center;min-height:56px}
+.join-clock .header-clock{position:static;left:auto;top:auto;transform:none}
 main{max-width:640px;margin:0 auto;padding:4px 14px 90px}
 nav{display:flex;position:sticky;top:0;background:var(--chalk);border-bottom:2px solid var(--pine);z-index:5;max-width:640px;margin:0 auto}
 nav button{flex:1;background:none;color:var(--mute);border-radius:0;padding:14px 0;font-weight:700;border-bottom:4px solid transparent;margin-bottom:-2px}
@@ -64,18 +74,18 @@ button.del:disabled{opacity:0;pointer-events:none}
 .confirm-card.confirm-scroll{max-height:80vh;overflow:auto}
 .confirm-actions{display:flex;justify-content:flex-end;gap:8px}
 button.danger{background:var(--rust)}
-.clock{text-align:center;padding:14px 16px;background:var(--pine);color:var(--chalk)}
-.clock-wait{background:var(--chalk);color:var(--ink);border-bottom:2px solid var(--pine)}
-.clock-over{background:var(--ink);color:var(--chalk)}
-.clock .phase{margin:0;font-weight:800;font-size:15px}
-.clock .time{margin:2px 0 4px;font:800 42px/1 Rockwell,Georgia,serif;font-variant-numeric:tabular-nums}
-.clock p{margin:4px 0 0}
-.clock .schedule{max-width:420px;margin:10px auto 0;text-align:left}
-.clock .schedule div{display:flex;justify-content:space-between;gap:12px;padding:2px 0;font-weight:700}
+.clock-note{max-width:640px;margin:0 auto;padding:12px 14px 0;color:var(--ink)}
+.clock-note .schedule{margin:8px 0 0;text-align:left}
+.clock-note .schedule div{display:flex;justify-content:space-between;gap:12px;padding:2px 0;font-weight:700}
 .clock-panel{max-width:640px;margin:0 auto;padding:12px 14px 0;text-align:left;color:var(--ink)}
 .clock-panel .mins{display:grid;gap:8px}
 .clock-panel input{margin:6px 0 0}
 .clock-actions{display:flex;justify-content:flex-end;gap:8px;margin:12px 0}
 @media (min-width:560px){
   .clock-panel .mins{grid-template-columns:1fr 1fr 1fr}
+}
+@media (max-width:420px){
+  .header-clock{font-size:22px}
+  .header-brand{max-width:calc(50% - 3.5rem)}
+  .app-header h1{font-size:18px}
 }

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SUBMISSIONS_CLOSED } from './hunt-clock'
 import { STATUS } from './types'
 import {
-  CONFLICT_APPROVED,
+  CONFLICT_ACCEPTED,
   CONFLICT_CHANGED,
   CONFLICT_DELETED,
   CONFLICT_REJECTED,
@@ -11,6 +11,7 @@ import {
   JUDGES_ONLY,
   MAX_PHOTO_BYTES,
   PERMISSION_ERR,
+  PHOTO_ACCEPTED,
   claimAction,
   createLoadGate,
   deleteTeamPhoto,
@@ -181,6 +182,14 @@ describe('saveTeamPhoto', () => {
       lookup: async () => ({ error: { message: 'permission denied for table submissions' }, photoPath: null }),
     })
     expect(await saveTeamPhoto(input)).toBe(LOOKUP_ERR)
+    expect(calls).toEqual(['lookup'])
+  })
+
+  it('stops before upload when the current photo was already accepted', async () => {
+    const { input, calls } = photoInput({
+      lookup: async () => ({ error: { code: '23514', message: PHOTO_ACCEPTED }, photoPath: 'team-1/old.jpg' }),
+    })
+    expect(await saveTeamPhoto(input)).toBe(PHOTO_ACCEPTED)
     expect(calls).toEqual(['lookup'])
   })
 
@@ -442,7 +451,7 @@ describe('concurrent reviews', () => {
     const input: Parameters<typeof reviewSubmission>[0] = {
       judgeId: 'judgeId' in over ? (over.judgeId ?? null) : 'judge-1',
       expectedPath: over.expectedPath === undefined ? photo.photo_path : over.expectedPath,
-      nextStatus: over.nextStatus ?? STATUS.approved,
+      nextStatus: over.nextStatus ?? STATUS.accepted,
       update: async () => {
         calls.push('update')
         return over.update ? over.update() : { error: null, updated: true }
@@ -456,7 +465,7 @@ describe('concurrent reviews', () => {
     return { input, calls }
   }
 
-  it('lets the first judge approve and tells the second the photo was approved', async () => {
+  it('lets the first judge approve and tells the second the photo was accepted', async () => {
     const winner = attempt()
     expect(await reviewSubmission(winner.input)).toBeNull()
     expect(winner.calls).toEqual(['update', 'refresh'])
@@ -467,10 +476,10 @@ describe('concurrent reviews', () => {
       update: async () => ({ error: null, updated: false }),
       readCurrent: async () => ({
         error: null,
-        row: { photo_path: photo.photo_path, submission_status: STATUS.approved },
+        row: { photo_path: photo.photo_path, submission_status: STATUS.accepted },
       }),
     })
-    expect(await reviewSubmission(loser.input)).toBe(CONFLICT_APPROVED)
+    expect(await reviewSubmission(loser.input)).toBe(CONFLICT_ACCEPTED)
     expect(loser.calls).toContain('refresh')
   })
 
@@ -510,7 +519,7 @@ describe('concurrent reviews', () => {
       update: async () => { throw new Error('request timeout') },
       readCurrent: async () => ({
         error: null,
-        row: { photo_path: photo.photo_path, submission_status: STATUS.approved },
+        row: { photo_path: photo.photo_path, submission_status: STATUS.accepted },
       }),
     })
     expect(await reviewSubmission(input)).toBeNull()

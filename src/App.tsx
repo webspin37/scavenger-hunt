@@ -2,6 +2,7 @@ import {
   useEffect,
   useMemo,
   useState,
+  type CSSProperties,
   type FormEvent,
   type ReactNode,
 } from "react";
@@ -167,6 +168,8 @@ function HuntTab({
       {items.map((i) => {
         const s = mine.get(i.item_id);
         const ok = !!s && countsForScore(s);
+        const accepted = s?.submission_status === STATUS.accepted;
+        const canReplace = !!s && !accepted;
         const uploadedBy = s?.photo_path
           ? s.players?.player_name ||
             (s.fk_player_id === me.player_id ? me.player_name : "")
@@ -179,7 +182,7 @@ function HuntTab({
               <div className="note">
                 {i.item_points} points
                 {uploadedBy ? ` · by ${uploadedBy}` : ""}
-                {s?.submission_status === STATUS.approved ? " · Approved" : ""}
+                {accepted ? " · Accepted" : ""}
               </div>
               {s?.submission_status === STATUS.rejected && (
                 <div className="bad">A judge rejected this photo. Try again.
@@ -189,45 +192,49 @@ function HuntTab({
             {s?.photo_path && (
               <div className="thumb-wrap">
                 <img className="thumb" src={photoUrl(s.photo_path)} alt="" />
-                <DeletePhotoButton
-                  label={`Delete photo for ${i.item_name}`}
-                  disabled={!!busy[i.item_id] || !photosOpen}
-                  onClick={() => onDelete(s)}
-                />
+                {!accepted && (
+                  <DeletePhotoButton
+                    label={`Delete photo for ${i.item_name}`}
+                    disabled={!!busy[i.item_id] || !photosOpen}
+                    onClick={() => onDelete(s)}
+                  />
+                )}
               </div>
             )}
-            <label
-              className={
-                "file" +
-                (s ? " alt sm" : "") +
-                (busy[i.item_id] || !photosOpen ? " is-busy" : "")
-              }
-            >
-              {busy[i.item_id] === "delete"
-                ? "Deleting…"
-                : busy[i.item_id]
-                  ? "Uploading…"
-                  : !photosOpen
-                    ? "Closed"
-                    : s
-                      ? "Replace"
-                      : "Add photo"}
-              <input
-                type="file"
-                accept="image/*"
-                aria-label={
-                  s
-                    ? `Replace photo for ${i.item_name}`
-                    : `Add photo for ${i.item_name}`
+            {!accepted && (
+              <label
+                className={
+                  "file" +
+                  (s ? " alt sm" : "") +
+                  (busy[i.item_id] || !photosOpen ? " is-busy" : "")
                 }
-                disabled={!!busy[i.item_id] || !photosOpen}
-                onChange={(e) => {
-                  const file = e.currentTarget.files?.[0];
-                  e.currentTarget.value = "";
-                  if (file) onFile(i, file);
-                }}
-              />
-            </label>
+              >
+                {busy[i.item_id] === "delete"
+                  ? "Deleting…"
+                  : busy[i.item_id]
+                    ? "Uploading…"
+                    : !photosOpen
+                      ? "Closed"
+                      : canReplace
+                        ? "Replace"
+                        : "Add photo"}
+                <input
+                  type="file"
+                  accept="image/*"
+                  aria-label={
+                    canReplace
+                      ? `Replace photo for ${i.item_name}`
+                      : `Add photo for ${i.item_name}`
+                  }
+                  disabled={!!busy[i.item_id] || !photosOpen}
+                  onChange={(e) => {
+                    const file = e.currentTarget.files?.[0];
+                    e.currentTarget.value = "";
+                    if (file) onFile(i, file);
+                  }}
+                />
+              </label>
+            )}
           </div>
         );
       })}
@@ -278,7 +285,7 @@ function GalleryTab({
                 alt={item?.item_name ?? "Photo"}
                 loading="lazy"
               />
-              {me && s.fk_team_id === me.fk_team_id && (
+              {me && s.fk_team_id === me.fk_team_id && s.submission_status !== STATUS.accepted && (
                 <DeletePhotoButton
                   label={`Delete photo for ${item?.item_name ?? "this item"}`}
                   disabled={(s.fk_item_id ? !!busy[s.fk_item_id] : false) || !photosOpen}
@@ -297,17 +304,17 @@ function GalleryTab({
                     : ""}
                 </div>
                 {rejected && <div className="bad">Rejected</div>}
-                {s.submission_status === STATUS.approved && (
-                  <div className="note">Approved</div>
+                {s.submission_status === STATUS.accepted && (
+                  <div className="note">Accepted</div>
                 )}
               </div>
               {judge && (
                 <div>
-                  {s.submission_status !== STATUS.approved && (
+                  {s.submission_status !== STATUS.accepted && (
                     <button
                       className="alt sm"
                       disabled={reviewBusy}
-                      onClick={() => onReview(s, STATUS.approved)}
+                      onClick={() => onReview(s, STATUS.accepted)}
                     >
                       Approve
                     </button>
@@ -433,22 +440,60 @@ function minuteFields(strategy: string, active: string, grace: string): HuntDura
   return { strategyMinutes, activeMinutes, graceMinutes };
 }
 
+type HuntClockState = ReturnType<typeof useHunt>["huntClock"];
+
+/** Header fill uses existing phase colors; width is overall remaining time. */
+function headerClockStyle(clock: HuntClockState): CSSProperties | undefined {
+  if (!clock.ready || clock.phase === "waiting" || clock.phase === "closed") return undefined;
+  if (!clock.background) return undefined;
+  return {
+    ["--header-fill" as string]: clock.background,
+    ["--header-progress" as string]: String(clock.progressRemaining),
+  };
+}
+
+function headerClockClass(clock: HuntClockState): string {
+  const showProgress = clock.ready && clock.started && clock.phase !== "waiting" && clock.phase !== "closed";
+  return "app-header"
+    + (showProgress ? " has-progress" : "")
+    + (clock.phase === "closed" ? " is-over" : "")
+    + (clock.paused ? " is-paused" : "");
+}
+
+function HeaderCountdown({ clock }: { clock: HuntClockState }) {
+  if (!clock.ready || !clock.started) return null;
+  return (
+    <p
+      className="header-clock"
+      role="timer"
+      aria-live="off"
+      aria-label={clock.paused ? `Paused ${clock.timeLabel}` : clock.timeLabel}
+    >
+      {clock.timeLabel}
+    </p>
+  );
+}
+
 function HuntClockBanner({
   clock,
   judge,
   onSave,
   onStart,
   onReset,
+  onPause,
+  onResume,
 }: {
-  clock: ReturnType<typeof useHunt>["huntClock"];
+  clock: HuntClockState;
   judge: boolean;
   onSave: (d: HuntDurations) => Promise<string | null>;
   onStart: (d: HuntDurations) => Promise<string | null>;
   onReset: () => void;
+  onPause: () => Promise<string | null>;
+  onResume: () => Promise<string | null>;
 }) {
   const [draft, setDraft] = useState<{ strategy: string; active: string; grace: string } | null>(null);
   const [formErr, setFormErr] = useState("");
-  const [pending, setPending] = useState<"save" | "start" | null>(null);
+  const [pending, setPending] = useState<"save" | "start" | "pause" | "resume" | null>(null);
   const strategy = draft?.strategy ?? String(clock.strategyMinutes);
   const active = draft?.active ?? String(clock.activeMinutes);
   const grace = draft?.grace ?? String(clock.graceMinutes);
@@ -460,10 +505,17 @@ function HuntClockBanner({
     });
   };
 
-  const paint = clock.background ? { background: clock.background, color: clock.text ?? undefined } : undefined;
-  const className = "clock"
-    + (!clock.ready || clock.phase === "waiting" ? " clock-wait" : "")
-    + (clock.phase === "closed" ? " clock-over" : "");
+  const runPauseAction = async (kind: "pause" | "resume") => {
+    if (pending) return;
+    setPending(kind);
+    setFormErr("");
+    try {
+      const message = await (kind === "pause" ? onPause() : onResume());
+      setFormErr(message ?? "");
+    } finally {
+      setPending(null);
+    }
+  };
 
   const run = async (kind: "save" | "start") => {
     if (pending) return;
@@ -488,6 +540,29 @@ function HuntClockBanner({
     }
   };
 
+  const waitingNote = clock.ready && clock.phase === "waiting" ? (
+    <div className="clock-note">
+      {!clock.error && (
+        <>
+          <p className="note">Waiting for judge to start the hunt</p>
+          <div className="schedule">
+            <div><span>Starting strategy</span><span>{clock.strategyMinutes} minutes</span></div>
+            <div><span>Active hunt</span><span>{clock.activeMinutes} minutes</span></div>
+            <div><span>Final submissions</span><span>{clock.graceMinutes} minutes</span></div>
+          </div>
+          <p className="note">Photos can be sent during the active hunt. The final submission period runs after photos close.</p>
+        </>
+      )}
+      {clock.error && <p className="err">{clock.error}</p>}
+    </div>
+  ) : null;
+
+  const pausedNote = clock.ready && clock.paused ? (
+    <div className="clock-note">
+      <p className="note">The hunt is temporarily paused. Photos are closed until a judge resumes.</p>
+    </div>
+  ) : null;
+
   const controls = judge && clock.ready ? (
     <div className="clock-panel">
       {clock.started ? (
@@ -504,8 +579,29 @@ function HuntClockBanner({
               <input value={clock.graceMinutes} disabled />
             </label>
           </div>
+          <div className="err">{formErr}</div>
           <div className="clock-actions">
-            <button type="button" className="alt" onClick={onReset}>Reset clock</button>
+            {clock.paused ? (
+              <button
+                type="button"
+                disabled={pending != null}
+                onClick={() => void runPauseAction("resume")}
+              >
+                {pending === "resume" ? "Resuming…" : "Resume"}
+              </button>
+            ) : clock.phase !== "closed" ? (
+              <button
+                type="button"
+                className="alt"
+                disabled={pending != null}
+                onClick={() => void runPauseAction("pause")}
+              >
+                {pending === "pause" ? "Pausing…" : "Pause"}
+              </button>
+            ) : null}
+            <button type="button" className="alt" disabled={pending != null} onClick={onReset}>
+              Reset clock
+            </button>
           </div>
         </>
       ) : (
@@ -560,48 +656,9 @@ function HuntClockBanner({
 
   return (
     <>
-    <section className={className} style={paint} role="timer" aria-live="off">
-      {!clock.ready && <p className="phase">{clock.error || "Loading the hunt clock…"}</p>}
-      {clock.ready && clock.phase === "waiting" && (
-        <>
-          <p className="phase">Waiting for judge to start the hunt</p>
-          <div className="schedule">
-            <div><span>Starting strategy</span><span>{clock.strategyMinutes} minutes</span></div>
-            <div><span>Active hunt</span><span>{clock.activeMinutes} minutes</span></div>
-            <div><span>Final submissions</span><span>{clock.graceMinutes} minutes</span></div>
-          </div>
-          <p>Photos can be sent during the active hunt and the final submission period.</p>
-        </>
-      )}
-      {clock.ready && clock.phase === "strategy" && (
-        <>
-          <p className="phase">Starting strategy</p>
-          <p className="time">{clock.timeLabel}</p>
-          <p>Photos open when this reaches zero.</p>
-        </>
-      )}
-      {clock.ready && clock.phase === "active" && (
-        <>
-          <p className="phase">Active hunt</p>
-          <p className="time">{clock.timeLabel}</p>
-          <p>Photos are open.</p>
-        </>
-      )}
-      {clock.ready && clock.phase === "grace" && (
-        <>
-          <p className="phase">Final submissions</p>
-          <p className="time">{clock.timeLabel}</p>
-          <p>Last chance to send photos.</p>
-        </>
-      )}
-      {clock.ready && clock.phase === "closed" && (
-        <>
-          <p className="phase">Hunt over</p>
-          <p>Photo submissions are closed.</p>
-        </>
-      )}
-    </section>
-    {controls}
+      {waitingNote}
+      {pausedNote}
+      {controls}
     </>
   );
 }
@@ -703,6 +760,14 @@ function App(): ReactNode {
       h.setErr("");
       setJudgeForm(v);
     };
+    const clockBar = h.huntClock.started ? (
+      <div
+        className={headerClockClass(h.huntClock) + " join-clock"}
+        style={headerClockStyle(h.huntClock)}
+      >
+        <HeaderCountdown clock={h.huntClock} />
+      </div>
+    ) : null;
     const clock = (
       <HuntClockBanner
         clock={h.huntClock}
@@ -710,10 +775,13 @@ function App(): ReactNode {
         onSave={h.saveHuntTiming}
         onStart={h.startHunt}
         onReset={() => setPendingReset(true)}
+        onPause={h.pauseHunt}
+        onResume={h.resumeHunt}
       />
     );
     return judgeForm ? (
       <>
+        {clockBar}
         {clock}
         <JudgeScreen
           err={h.err}
@@ -723,6 +791,7 @@ function App(): ReactNode {
       </>
     ) : (
       <>
+        {clockBar}
         {clock}
         <JoinScreen
           err={h.err}
@@ -741,8 +810,11 @@ function App(): ReactNode {
 
   return (
     <>
-      <header>
-        <div>
+      <header
+        className={headerClockClass(h.huntClock)}
+        style={headerClockStyle(h.huntClock)}
+      >
+        <div className="header-brand">
           <h1>Scavenger Hunt</h1>
           <p>
             {me
@@ -751,6 +823,7 @@ function App(): ReactNode {
             {me && h.judge ? " · Judge" : ""}
           </p>
         </div>
+        <HeaderCountdown clock={h.huntClock} />
         <div className="header-actions">
           <button
             type="button"
@@ -776,6 +849,8 @@ function App(): ReactNode {
         onSave={h.saveHuntTiming}
         onStart={h.startHunt}
         onReset={() => setPendingReset(true)}
+        onPause={h.pauseHunt}
+        onResume={h.resumeHunt}
       />
       <nav>
         {tabs.map(([k, label]) => (

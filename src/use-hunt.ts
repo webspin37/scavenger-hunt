@@ -24,7 +24,7 @@ const OLD_FILE_ERR = 'Your new photo is saved, but the previous file could not b
 const STORED_FILE_ERR = 'The photo was removed from the hunt, but the file is still stored.'
 export const JUDGES_ONLY = 'Judges only'
 export const PERMISSION_ERR = 'You no longer have permission to perform this action.'
-export const CONFLICT_APPROVED = 'Another judge already approved this photo.'
+export const CONFLICT_ACCEPTED = 'Another judge already accepted this photo.'
 export const CONFLICT_REJECTED = 'Another judge already rejected this photo.'
 export const CONFLICT_REPLACED = 'This photo was replaced by another user.'
 export const CONFLICT_DELETED = 'This photo was already deleted.'
@@ -36,12 +36,19 @@ const CLOCK_LOAD_ERR = 'Couldn’t load the hunt clock. Refresh and try again.'
 const CLOCK_SAVE_ERR = 'Couldn’t save the hunt timing. Try again.'
 const CLOCK_RESET_ERR = 'Couldn’t reset the hunt clock. Try again.'
 export const HUNT_ALREADY_STOPPED = 'The hunt clock is already stopped.'
+export const HUNT_ALREADY_PAUSED = 'The hunt is already paused.'
+export const HUNT_NOT_PAUSED = 'The hunt is not paused.'
+export const PHOTO_ACCEPTED = 'That photo was already accepted.'
+const CLOCK_PAUSE_ERR = 'Couldn’t pause the hunt. Try again.'
+const CLOCK_RESUME_ERR = 'Couldn’t resume the hunt. Try again.'
 
 type StoredClock = {
   strategyMinutes: number
   activeMinutes: number
   graceMinutes: number
   startedAt: string | null
+  pausedAt: string | null
+  pausedMs: number
 }
 
 type PhotoSnapshot = {
@@ -90,7 +97,7 @@ export function claimAction(inflight: Set<string>, id: string): boolean {
 export function reviewConflictMessage(current: PhotoSnapshot | null, expectedPath: string | null): string {
   if (!current) return CONFLICT_DELETED
   if (current.photo_path !== expectedPath) return CONFLICT_REPLACED
-  if (current.submission_status === STATUS.approved) return CONFLICT_APPROVED
+  if (current.submission_status === STATUS.accepted) return CONFLICT_ACCEPTED
   if (current.submission_status === STATUS.rejected) return CONFLICT_REJECTED
   return CONFLICT_CHANGED
 }
@@ -242,6 +249,8 @@ export async function saveTeamPhoto(input: SaveTeamPhotoInput): Promise<string |
     const existing = await input.lookup()
     if (existing.error) {
       logFailure('Could not look up the current photo', existing.error)
+      const message = String((existing.error as { message?: unknown }).message ?? '')
+      if (message.includes(PHOTO_ACCEPTED)) return PHOTO_ACCEPTED
       return LOOKUP_ERR
     }
     const blob = await shrink(input.file)
@@ -524,6 +533,8 @@ export function useHunt() {
       activeMinutes: row.active_minutes,
       graceMinutes: row.grace_minutes,
       startedAt: row.started_at,
+      pausedAt: row.paused_at,
+      pausedMs: Number(row.paused_ms) || 0,
     }
     clockRef.current = stored
     setClock(stored)
@@ -606,10 +617,10 @@ export function useHunt() {
   }, [screen, loadClock])
 
   useEffect(() => {
-    if (!clock?.startedAt || clockView?.phase === 'closed') return
+    if (!clock?.startedAt || clockView?.phase === 'closed' || clockView?.paused) return
     const id = window.setInterval(() => setNowMs(Date.now()), 250)
     return () => window.clearInterval(id)
-  }, [clock?.startedAt, clockView?.phase])
+  }, [clock?.startedAt, clockView?.phase, clockView?.paused])
 
   const join = async (playerName: string, teamCode: string) => {
     const name = playerName.trim()
@@ -664,6 +675,8 @@ export function useHunt() {
     const teamId = me?.fk_team_id
     if (!me || !teamId) return 'Join a team first'
     if (!photosOpen) return SUBMISSIONS_CLOSED
+    const current = subs.find((s) => s.fk_item_id === item.item_id && s.fk_team_id === teamId)
+    if (current?.submission_status === STATUS.accepted) return PHOTO_ACCEPTED
     const sizeError = photoSizeError(file.size)
     if (sizeError) return sizeError
     return withItemBusy(setBusy, item.item_id, 'upload', () => saveTeamPhoto({
@@ -674,10 +687,13 @@ export function useHunt() {
       lookup: async () => {
         const existing = await sb
           .from('submissions')
-          .select('photo_path')
+          .select('photo_path, submission_status')
           .eq('fk_item_id', item.item_id)
           .eq('fk_team_id', teamId)
           .maybeSingle()
+        if (existing.data?.submission_status === STATUS.accepted) {
+          return { error: { code: '23514', message: PHOTO_ACCEPTED }, photoPath: existing.data.photo_path ?? null }
+        }
         return { error: existing.error, photoPath: existing.data?.photo_path ?? null }
       },
       uploadNew: async (path, blob) => {
@@ -707,6 +723,7 @@ export function useHunt() {
     const teamId = me?.fk_team_id
     if (!me || !teamId) return 'Join a team first'
     if (!photosOpen) return SUBMISSIONS_CLOSED
+    if (s.submission_status === STATUS.accepted) return PHOTO_ACCEPTED
     if (s.fk_team_id !== teamId) return 'That photo belongs to another team'
     const run = () => deleteTeamPhoto({
       submissionId: s.submission_id,
@@ -850,6 +867,44 @@ export function useHunt() {
     return null
   }
 
+  const pauseHunt = async (): Promise<string | null> => {
+    if (!judgeId) return JUDGES_ONLY
+    if (!clockRef.current?.startedAt) return 'The hunt has not started.'
+    if (clockRef.current.pausedAt) return HUNT_ALREADY_PAUSED
+    const { data, error } = await sb.from('hunt').update({
+      paused_at: '1970-01-01T00:00:00.000Z',
+    }).eq('hunt_id', 1)
+      .not('started_at', 'is', null)
+      .is('paused_at', null)
+      .select('hunt_id')
+    if (error) {
+      if (isPermissionFailure(error)) return PERMISSION_ERR
+      return huntTimingMessage(error) ?? CLOCK_PAUSE_ERR
+    }
+    const latest = await loadClock()
+    if (!data?.length) {
+      if (latest?.pausedAt) return HUNT_ALREADY_PAUSED
+      return 'The hunt cannot be paused in this state.'
+    }
+    return null
+  }
+
+  const resumeHunt = async (): Promise<string | null> => {
+    if (!judgeId) return JUDGES_ONLY
+    if (!clockRef.current?.pausedAt) return HUNT_NOT_PAUSED
+    const { data, error } = await sb.from('hunt').update({ paused_at: null })
+      .eq('hunt_id', 1)
+      .not('paused_at', 'is', null)
+      .select('hunt_id')
+    if (error) {
+      if (isPermissionFailure(error)) return PERMISSION_ERR
+      return huntTimingMessage(error) ?? CLOCK_RESUME_ERR
+    }
+    await loadClock()
+    if (!data?.length) return HUNT_NOT_PAUSED
+    return null
+  }
+
   return {
     screen,
     me,
@@ -869,6 +924,8 @@ export function useHunt() {
     saveHuntTiming,
     startHunt,
     resetHunt,
+    pauseHunt,
+    resumeHunt,
     huntClock: {
       ready: clock != null,
       error: clockError,
@@ -878,7 +935,9 @@ export function useHunt() {
       started: clockView?.started ?? false,
       phase: clockView?.phase ?? 'waiting',
       timeLabel: clockView?.timeLabel ?? '',
+      progressRemaining: clockView?.progressRemaining ?? 0,
       open: photosOpen,
+      paused: clockView?.paused ?? false,
       background: clockView?.background ?? null,
       text: clockView?.text ?? null,
     },
@@ -892,10 +951,14 @@ function clockFromChange(value: unknown): StoredClock | null {
   if (typeof row.active_minutes !== 'number') return null
   if (typeof row.grace_minutes !== 'number') return null
   if (row.started_at != null && typeof row.started_at !== 'string') return null
+  if (row.paused_at != null && typeof row.paused_at !== 'string') return null
+  if (row.paused_ms != null && typeof row.paused_ms !== 'number' && typeof row.paused_ms !== 'string') return null
   return {
     strategyMinutes: row.strategy_minutes,
     activeMinutes: row.active_minutes,
     graceMinutes: row.grace_minutes,
     startedAt: typeof row.started_at === 'string' ? row.started_at : null,
+    pausedAt: typeof row.paused_at === 'string' ? row.paused_at : null,
+    pausedMs: Number(row.paused_ms) || 0,
   }
 }

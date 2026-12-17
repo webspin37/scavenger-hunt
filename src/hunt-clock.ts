@@ -6,8 +6,8 @@ export const MAX_PHASE_MINUTES = 1440
 export const MIN_ACTIVE_MINUTES = 1
 
 /** Share of the active hunt that stays green, then blends to yellow, then to red. */
-export const ACTIVE_GREEN_UNTIL = 0.6
-export const ACTIVE_YELLOW_UNTIL = 0.85
+export const ACTIVE_GREEN_UNTIL = 0.4
+export const ACTIVE_YELLOW_UNTIL = 0.75
 
 const MINUTE_MS = 60_000
 const INK = '#14201a'
@@ -23,6 +23,8 @@ export type HuntDurations = {
 
 export type HuntClockRow = HuntDurations & {
   startedAt: string | null
+  pausedAt?: string | null
+  pausedMs?: number
 }
 
 type Hsl = { h: number; s: number; l: number }
@@ -59,9 +61,16 @@ function wholeMinutes(n: number, min: number): boolean {
   return Number.isInteger(n) && n >= min && n <= MAX_PHASE_MINUTES
 }
 
+function parseInstant(value: string | null | undefined): number | null {
+  if (value == null) return null
+  const ms = Date.parse(value)
+  return Number.isNaN(ms) ? null : ms
+}
+
 /**
  * Phase at an authoritative server instant.
- * The boundary instant belongs to the next phase: submissions close at the exact end of grace.
+ * The boundary instant belongs to the next phase.
+ * Photo submissions close at the exact end of the active hunt; grace still counts down with photos closed.
  */
 export function huntPhase(serverNowMs: number, startedAtMs: number | null, d: HuntDurations): HuntPhase {
   if (startedAtMs == null) return 'waiting'
@@ -75,7 +84,7 @@ export function huntPhase(serverNowMs: number, startedAtMs: number | null, d: Hu
 }
 
 export function submissionsOpen(phase: HuntPhase): boolean {
-  return phase === 'active' || phase === 'grace'
+  return phase === 'active'
 }
 
 export function remainingMs(serverNowMs: number, startedAtMs: number | null, d: HuntDurations): number {
@@ -104,6 +113,21 @@ export function activeFraction(serverNowMs: number, startedAtMs: number | null, 
   const start = startedAtMs + d.strategyMinutes * MINUTE_MS
   const span = d.activeMinutes * MINUTE_MS
   return Math.min(1, Math.max(0, (serverNowMs - start) / span))
+}
+
+/**
+ * Remaining share of the full hunt (strategy + active + grace), clamped to 0–1.
+ * Used only for the header progress fill; phase timing stays unchanged.
+ */
+export function overallRemainingRatio(
+  serverNowMs: number,
+  startedAtMs: number | null,
+  d: HuntDurations,
+): number {
+  if (startedAtMs == null) return 0
+  const total = (d.strategyMinutes + d.activeMinutes + d.graceMinutes) * MINUTE_MS
+  if (total <= 0) return 0
+  return Math.min(1, Math.max(0, (startedAtMs + total - serverNowMs) / total))
 }
 
 function lerp(a: Hsl, b: Hsl, t: number): Hsl {
@@ -144,7 +168,10 @@ export type HuntClockView = {
   phase: HuntPhase
   remainingMs: number
   timeLabel: string
+  /** Full-hunt remaining share for the header fill (1 = full, 0 = empty). */
+  progressRemaining: number
   open: boolean
+  paused: boolean
   background: string | null
   text: string | null
   strategyMinutes: number
@@ -153,25 +180,38 @@ export type HuntClockView = {
   started: boolean
 }
 
-/** Display state from a stored row, the local clock, and the server offset. */
+/**
+ * Display state from a stored row, the local clock, and the server offset.
+ * effectiveStart = startedAt + pausedMs; clockNow = pausedAt ?? serverNow.
+ */
 export function describeClock(row: HuntClockRow, nowMs: number, offsetMs: number): HuntClockView {
   const durations: HuntDurations = {
     strategyMinutes: row.strategyMinutes,
     activeMinutes: row.activeMinutes,
     graceMinutes: row.graceMinutes,
   }
-  const parsed = row.startedAt == null ? null : Date.parse(row.startedAt)
-  const startedAtMs = parsed == null || Number.isNaN(parsed) ? null : parsed
+  const startedAtMs = parseInstant(row.startedAt)
+  const pausedAtMs = parseInstant(row.pausedAt ?? null)
+  const pausedMs = Math.max(0, row.pausedMs ?? 0)
   const unreadableStart = row.startedAt != null && startedAtMs == null
+  const unreadablePause = row.pausedAt != null && pausedAtMs == null
+  const paused = pausedAtMs != null && !unreadablePause
   const serverNowMs = nowMs + offsetMs
-  const phase: HuntPhase = unreadableStart ? 'closed' : huntPhase(serverNowMs, startedAtMs, durations)
-  const fraction = activeFraction(serverNowMs, startedAtMs, durations)
+  const clockNowMs = paused ? pausedAtMs : serverNowMs
+  const effectiveStartMs = startedAtMs == null ? null : startedAtMs + pausedMs
+  const phase: HuntPhase = unreadableStart || unreadablePause
+    ? 'closed'
+    : huntPhase(clockNowMs, effectiveStartMs, durations)
+  const fraction = activeFraction(clockNowMs, effectiveStartMs, durations)
   const paint = phaseAppearance(phase, fraction)
+  const left = remainingMs(clockNowMs, effectiveStartMs, durations)
   return {
     phase,
-    remainingMs: remainingMs(serverNowMs, startedAtMs, durations),
-    timeLabel: formatRemaining(remainingMs(serverNowMs, startedAtMs, durations)),
-    open: submissionsOpen(phase),
+    remainingMs: left,
+    timeLabel: formatRemaining(left),
+    progressRemaining: overallRemainingRatio(clockNowMs, effectiveStartMs, durations),
+    open: !paused && submissionsOpen(phase),
+    paused,
     background: paint?.background ?? null,
     text: paint?.text ?? null,
     strategyMinutes: row.strategyMinutes,
@@ -193,6 +233,12 @@ export function huntTimingMessage(error: unknown): string | null {
   }
   if (text.includes('The start time cannot be moved')) {
     return 'The start time cannot be moved. Reset the clock to start over.'
+  }
+  if (text.includes('The hunt cannot be paused in this state')) {
+    return 'The hunt cannot be paused in this state.'
+  }
+  if (text.includes('The hunt has not started')) {
+    return 'The hunt has not started.'
   }
   return null
 }
