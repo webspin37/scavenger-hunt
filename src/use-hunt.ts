@@ -1,4 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  durationFieldError,
+  describeClock,
+  huntTimingMessage,
+  submissionsClosedMessage,
+  SUBMISSIONS_CLOSED,
+} from './hunt-clock'
+import type { HuntClockView, HuntDurations } from './hunt-clock'
 import { sb } from './supabase'
 import { STATUS } from './types'
 import type { Item, PlayerWithTeam, Screen, SubmissionStatus, SubmissionWithRefs, TeamRef } from './types'
@@ -22,6 +30,19 @@ export const CONFLICT_REPLACED = 'This photo was replaced by another user.'
 export const CONFLICT_DELETED = 'This photo was already deleted.'
 export const CONFLICT_CHANGED = 'Someone else changed this record. The latest information has been loaded.'
 export const CONNECTION_UNSURE = 'Your request may have succeeded, but the connection was interrupted. Please refresh to verify.'
+export const TIMING_CONFLICT = 'Another judge changed the timing. The latest minutes are shown.'
+export const HUNT_ALREADY_STARTED = 'The hunt has already started.'
+const CLOCK_LOAD_ERR = 'Couldn’t load the hunt clock. Refresh and try again.'
+const CLOCK_SAVE_ERR = 'Couldn’t save the hunt timing. Try again.'
+const CLOCK_RESET_ERR = 'Couldn’t reset the hunt clock. Try again.'
+export const HUNT_ALREADY_STOPPED = 'The hunt clock is already stopped.'
+
+type StoredClock = {
+  strategyMinutes: number
+  activeMinutes: number
+  graceMinutes: number
+  startedAt: string | null
+}
 
 type PhotoSnapshot = {
   photo_path: string | null
@@ -244,13 +265,17 @@ export async function saveTeamPhoto(input: SaveTeamPhotoInput): Promise<string |
     })
     if (saved.error) {
       logFailure('Photo record update failed', saved.error)
-      return settleUpload(input, path, isUncertainFailure(saved.error))
+      const settled = await settleUpload(input, path, isUncertainFailure(saved.error))
+      if (settled == null) return null
+      return submissionsClosedMessage(saved.error) ?? settled
     }
     return finishSavedPhoto(input, path, saved.previousPath ?? null)
   } catch (e) {
     logFailure('Photo upload failed', e)
-    if (!uploadedPath) return UPLOAD_ERR
-    return settleUpload(input, uploadedPath, true)
+    if (!uploadedPath) return submissionsClosedMessage(e) ?? UPLOAD_ERR
+    const settled = await settleUpload(input, uploadedPath, true)
+    if (settled == null) return null
+    return submissionsClosedMessage(e) ?? settled
   }
 }
 
@@ -333,6 +358,7 @@ export async function deleteTeamPhoto(input: DeleteTeamPhotoInput): Promise<stri
     if (deleted.error) {
       logFailure('Photo delete failed', deleted.error)
       if (isUncertainFailure(deleted.error)) return settleUncertainDelete(input)
+      if (submissionsClosedMessage(deleted.error)) return SUBMISSIONS_CLOSED
       return isPermissionFailure(deleted.error) ? PERMISSION_ERR : DELETE_ERR
     }
     if (!deleted.deleted) {
@@ -343,6 +369,7 @@ export async function deleteTeamPhoto(input: DeleteTeamPhotoInput): Promise<stri
     return removeStoredFile(input)
   } catch (e) {
     logFailure('Photo delete failed', e)
+    if (submissionsClosedMessage(e)) return SUBMISSIONS_CLOSED
     return settleUncertainDelete(input)
   }
 }
@@ -409,9 +436,15 @@ export function useHunt() {
   const [busy, setBusy] = useState<Record<string, 'upload' | 'delete'>>({})
   const [reviewing, setReviewing] = useState<Record<string, true>>({})
   const [err, setErr] = useState('')
+  const [clock, setClock] = useState<StoredClock | null>(null)
+  const [clockError, setClockError] = useState('')
+  const [nowMs, setNowMs] = useState(() => Date.now())
+  const [offsetMs, setOffsetMs] = useState(0)
   const started = useRef(false)
   const loads = useRef(createLoadGate())
   const reviewingIds = useRef(new Set<string>())
+  const clockGen = useRef(0)
+  const clockRef = useRef<StoredClock | null>(null)
 
   const loadSubs = useCallback(async (): Promise<string | null> => {
     const gen = loads.current.start()
@@ -471,6 +504,38 @@ export function useHunt() {
     return { player, judgeId: jid, error: null }
   }, [loadSubs])
 
+  const loadClock = useCallback(async (): Promise<StoredClock | null> => {
+    const gen = ++clockGen.current
+    const { data, error } = await sb.rpc('hunt_state')
+    if (gen !== clockGen.current) return clockRef.current
+    const row = data?.[0]
+    if (error || !row) {
+      if (clockRef.current == null) setClockError(CLOCK_LOAD_ERR)
+      return null
+    }
+    const now = Date.now()
+    const offset = Date.parse(row.server_now) - now
+    if (Number.isNaN(offset)) {
+      if (clockRef.current == null) setClockError(CLOCK_LOAD_ERR)
+      return null
+    }
+    const stored: StoredClock = {
+      strategyMinutes: row.strategy_minutes,
+      activeMinutes: row.active_minutes,
+      graceMinutes: row.grace_minutes,
+      startedAt: row.started_at,
+    }
+    clockRef.current = stored
+    setClock(stored)
+    setNowMs(now)
+    setOffsetMs(offset)
+    setClockError('')
+    return stored
+  }, [])
+
+  const clockView: HuntClockView | null = clock ? describeClock(clock, nowMs, offsetMs) : null
+  const photosOpen = clockView?.open ?? false
+
   // Start once: anonymous sign-in, then load items and who I am
   useEffect(() => {
     if (started.current) return
@@ -479,6 +544,7 @@ export function useHunt() {
       try {
         const signInError = await ensureSession()
         if (signInError) { setErr(signInError); setScreen('error'); return }
+        void loadClock()
         const { data, error } = await sb.from('items').select('*').order('sort_by')
         if (error) {
           setErr('Couldn’t load the hunt. Refresh and try again.')
@@ -492,7 +558,7 @@ export function useHunt() {
         setScreen('error')
       }
     })()
-  }, [loadMe])
+  }, [loadMe, loadClock])
 
   // Live updates while the app screen is showing
   useEffect(() => {
@@ -508,6 +574,42 @@ export function useHunt() {
       document.removeEventListener('visibilitychange', onVisible)
     }
   }, [screen, loadSubs])
+
+  // The row is the clock. The interval only redraws; it does not decide the phase.
+  useEffect(() => {
+    if (screen !== 'app' && screen !== 'join') return
+    const refresh = () => { void loadClock() }
+    const slow = window.setInterval(refresh, 30_000)
+    const onVisible = () => { if (!document.hidden) refresh() }
+    document.addEventListener('visibilitychange', onVisible)
+    const ch = sb.channel('hunt').on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'hunt' },
+      (payload) => {
+        const next = clockFromChange(payload.new)
+        if (!next) {
+          void loadClock()
+          return
+        }
+        clockGen.current += 1
+        clockRef.current = next
+        setClock(next)
+        setNowMs(Date.now())
+        setClockError('')
+      },
+    ).subscribe()
+    return () => {
+      window.clearInterval(slow)
+      document.removeEventListener('visibilitychange', onVisible)
+      sb.removeChannel(ch)
+    }
+  }, [screen, loadClock])
+
+  useEffect(() => {
+    if (!clock?.startedAt || clockView?.phase === 'closed') return
+    const id = window.setInterval(() => setNowMs(Date.now()), 250)
+    return () => window.clearInterval(id)
+  }, [clock?.startedAt, clockView?.phase])
 
   const join = async (playerName: string, teamCode: string) => {
     const name = playerName.trim()
@@ -561,6 +663,7 @@ export function useHunt() {
   const upload = async (item: Item, file: File): Promise<string | null> => {
     const teamId = me?.fk_team_id
     if (!me || !teamId) return 'Join a team first'
+    if (!photosOpen) return SUBMISSIONS_CLOSED
     const sizeError = photoSizeError(file.size)
     if (sizeError) return sizeError
     return withItemBusy(setBusy, item.item_id, 'upload', () => saveTeamPhoto({
@@ -603,6 +706,7 @@ export function useHunt() {
   const removePhoto = async (s: SubmissionWithRefs): Promise<string | null> => {
     const teamId = me?.fk_team_id
     if (!me || !teamId) return 'Join a team first'
+    if (!photosOpen) return SUBMISSIONS_CLOSED
     if (s.fk_team_id !== teamId) return 'That photo belongs to another team'
     const run = () => deleteTeamPhoto({
       submissionId: s.submission_id,
@@ -679,5 +783,119 @@ export function useHunt() {
     }
   }
 
-  return { screen, me, judge: judgeId !== null, items, subs, busy, reviewing, err, setErr, join, leave, judgeLogin, upload, removePhoto, review }
+  const saveHuntTiming = async (d: HuntDurations): Promise<string | null> => {
+    if (!judgeId) return JUDGES_ONLY
+    const invalid = durationFieldError(d)
+    if (invalid) return invalid
+    const baseline = clockRef.current
+    if (!baseline) return CLOCK_LOAD_ERR
+    if (baseline.startedAt) return HUNT_ALREADY_STARTED
+    const { data, error } = await sb.from('hunt').update({
+      strategy_minutes: d.strategyMinutes,
+      active_minutes: d.activeMinutes,
+      grace_minutes: d.graceMinutes,
+    }).eq('hunt_id', 1)
+      .is('started_at', null)
+      .eq('strategy_minutes', baseline.strategyMinutes)
+      .eq('active_minutes', baseline.activeMinutes)
+      .eq('grace_minutes', baseline.graceMinutes)
+      .select('hunt_id')
+    if (error) {
+      if (isPermissionFailure(error)) return PERMISSION_ERR
+      return huntTimingMessage(error) ?? CLOCK_SAVE_ERR
+    }
+    if (!data?.length) {
+      const latest = await loadClock()
+      if (latest?.startedAt) return HUNT_ALREADY_STARTED
+      return TIMING_CONFLICT
+    }
+    await loadClock()
+    return null
+  }
+
+  const startHunt = async (d: HuntDurations): Promise<string | null> => {
+    if (!judgeId) return JUDGES_ONLY
+    const invalid = durationFieldError(d)
+    if (invalid) return invalid
+    if (!clockRef.current) return CLOCK_LOAD_ERR
+    if (clockRef.current.startedAt) return HUNT_ALREADY_STARTED
+    const { data, error } = await sb.from('hunt').update({
+      strategy_minutes: d.strategyMinutes,
+      active_minutes: d.activeMinutes,
+      grace_minutes: d.graceMinutes,
+      started_at: '1970-01-01T00:00:00.000Z',
+    }).eq('hunt_id', 1).is('started_at', null).select('hunt_id')
+    if (error) {
+      if (isPermissionFailure(error)) return PERMISSION_ERR
+      return huntTimingMessage(error) ?? CLOCK_SAVE_ERR
+    }
+    await loadClock()
+    if (!data?.length) return HUNT_ALREADY_STARTED
+    return null
+  }
+
+  /** Stops the clock and unlocks the durations. Does not delete photos. */
+  const resetHunt = async (): Promise<string | null> => {
+    if (!judgeId) return JUDGES_ONLY
+    const { data, error } = await sb.from('hunt').update({ started_at: null })
+      .eq('hunt_id', 1)
+      .not('started_at', 'is', null)
+      .select('hunt_id')
+    if (error) {
+      if (isPermissionFailure(error)) return PERMISSION_ERR
+      return huntTimingMessage(error) ?? CLOCK_RESET_ERR
+    }
+    await loadClock()
+    if (!data?.length) return HUNT_ALREADY_STOPPED
+    return null
+  }
+
+  return {
+    screen,
+    me,
+    judge: judgeId !== null,
+    items,
+    subs,
+    busy,
+    reviewing,
+    err,
+    setErr,
+    join,
+    leave,
+    judgeLogin,
+    upload,
+    removePhoto,
+    review,
+    saveHuntTiming,
+    startHunt,
+    resetHunt,
+    huntClock: {
+      ready: clock != null,
+      error: clockError,
+      strategyMinutes: clockView?.strategyMinutes ?? 0,
+      activeMinutes: clockView?.activeMinutes ?? 0,
+      graceMinutes: clockView?.graceMinutes ?? 0,
+      started: clockView?.started ?? false,
+      phase: clockView?.phase ?? 'waiting',
+      timeLabel: clockView?.timeLabel ?? '',
+      open: photosOpen,
+      background: clockView?.background ?? null,
+      text: clockView?.text ?? null,
+    },
+  }
+}
+
+function clockFromChange(value: unknown): StoredClock | null {
+  if (value == null || typeof value !== 'object') return null
+  const row = value as Record<string, unknown>
+  if (typeof row.strategy_minutes !== 'number') return null
+  if (typeof row.active_minutes !== 'number') return null
+  if (typeof row.grace_minutes !== 'number') return null
+  if (row.started_at != null && typeof row.started_at !== 'string') return null
+  return {
+    strategyMinutes: row.strategy_minutes,
+    activeMinutes: row.active_minutes,
+    graceMinutes: row.grace_minutes,
+    startedAt: typeof row.started_at === 'string' ? row.started_at : null,
+  }
 }

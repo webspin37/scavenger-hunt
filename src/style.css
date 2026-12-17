@@ -64,3 +64,18 @@ button.del:disabled{opacity:0;pointer-events:none}
 .confirm-card.confirm-scroll{max-height:80vh;overflow:auto}
 .confirm-actions{display:flex;justify-content:flex-end;gap:8px}
 button.danger{background:var(--rust)}
+.clock{text-align:center;padding:14px 16px;background:var(--pine);color:var(--chalk)}
+.clock-wait{background:var(--chalk);color:var(--ink);border-bottom:2px solid var(--pine)}
+.clock-over{background:var(--ink);color:var(--chalk)}
+.clock .phase{margin:0;font-weight:800;font-size:15px}
+.clock .time{margin:2px 0 4px;font:800 42px/1 Rockwell,Georgia,serif;font-variant-numeric:tabular-nums}
+.clock p{margin:4px 0 0}
+.clock .schedule{max-width:420px;margin:10px auto 0;text-align:left}
+.clock .schedule div{display:flex;justify-content:space-between;gap:12px;padding:2px 0;font-weight:700}
+.clock-panel{max-width:640px;margin:0 auto;padding:12px 14px 0;text-align:left;color:var(--ink)}
+.clock-panel .mins{display:grid;gap:8px}
+.clock-panel input{margin:6px 0 0}
+.clock-actions{display:flex;justify-content:flex-end;gap:8px;margin:12px 0}
+@media (min-width:560px){
+  .clock-panel .mins{grid-template-columns:1fr 1fr 1fr}
+}

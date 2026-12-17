@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { SUBMISSIONS_CLOSED } from './hunt-clock'
 import { STATUS } from './types'
 import {
   CONFLICT_APPROVED,
@@ -183,6 +184,15 @@ describe('saveTeamPhoto', () => {
     expect(calls).toEqual(['lookup'])
   })
 
+  it('removes only the new file when the submission window is closed', async () => {
+    const { input, calls } = photoInput({
+      saveRow: async () => ({ error: { code: '23514', message: SUBMISSIONS_CLOSED } }),
+    })
+    expect(await saveTeamPhoto(input)).toBe(SUBMISSIONS_CLOSED)
+    expect(calls.some((c) => c.startsWith('remove:team-1/item-1-'))).toBe(true)
+    expect(calls.some((c) => c === 'remove:team-1/old.jpg')).toBe(false)
+  })
+
   it('does not delete the previous file when the database update fails', async () => {
     const { input, calls, notices } = photoInput({
       saveRow: async () => ({ error: { code: '23505', message: 'duplicate key' } }),
@@ -276,6 +286,14 @@ describe('deleteTeamPhoto', () => {
     }
     return { input, calls }
   }
+
+  it('leaves the stored file in place when submissions are closed', async () => {
+    const { input, calls } = deletion({
+      deleteRow: async () => ({ error: { code: '23514', message: SUBMISSIONS_CLOSED }, deleted: false }),
+    })
+    expect(await deleteTeamPhoto(input)).toBe(SUBMISSIONS_CLOSED)
+    expect(calls).toEqual(['delete-row'])
+  })
 
   it('returns a friendly message when the database returns an error', async () => {
     const { input, calls } = deletion({

@@ -5,7 +5,13 @@ import {
   type FormEvent,
   type ReactNode,
 } from "react";
-import { CONNECTION_UNSURE, useHunt } from "./use-hunt";
+import {
+  durationFieldError,
+  parseMinuteInput,
+  SUBMISSIONS_CLOSED,
+  type HuntDurations,
+} from "./hunt-clock";
+import { CONNECTION_UNSURE, HUNT_ALREADY_STARTED, TIMING_CONFLICT, useHunt } from "./use-hunt";
 import { photoUrl } from "./supabase";
 import { STATUS, countsForScore } from "./types";
 import type { Item, PlayerWithTeam, SubmissionStatus, SubmissionWithRefs } from "./types";
@@ -131,6 +137,7 @@ function HuntTab({
   subs,
   me,
   busy,
+  photosOpen,
   onFile,
   onDelete,
 }: {
@@ -138,6 +145,7 @@ function HuntTab({
   subs: SubmissionWithRefs[];
   me: PlayerWithTeam;
   busy: Record<string, "upload" | "delete">;
+  photosOpen: boolean;
   onFile: (i: Item, file: File) => void;
   onDelete: (s: SubmissionWithRefs) => void;
 }) {
@@ -183,7 +191,7 @@ function HuntTab({
                 <img className="thumb" src={photoUrl(s.photo_path)} alt="" />
                 <DeletePhotoButton
                   label={`Delete photo for ${i.item_name}`}
-                  disabled={!!busy[i.item_id]}
+                  disabled={!!busy[i.item_id] || !photosOpen}
                   onClick={() => onDelete(s)}
                 />
               </div>
@@ -192,16 +200,18 @@ function HuntTab({
               className={
                 "file" +
                 (s ? " alt sm" : "") +
-                (busy[i.item_id] ? " is-busy" : "")
+                (busy[i.item_id] || !photosOpen ? " is-busy" : "")
               }
             >
               {busy[i.item_id] === "delete"
                 ? "Deleting…"
                 : busy[i.item_id]
                   ? "Uploading…"
-                  : s
-                    ? "Replace"
-                    : "Add photo"}
+                  : !photosOpen
+                    ? "Closed"
+                    : s
+                      ? "Replace"
+                      : "Add photo"}
               <input
                 type="file"
                 accept="image/*"
@@ -210,7 +220,7 @@ function HuntTab({
                     ? `Replace photo for ${i.item_name}`
                     : `Add photo for ${i.item_name}`
                 }
-                disabled={!!busy[i.item_id]}
+                disabled={!!busy[i.item_id] || !photosOpen}
                 onChange={(e) => {
                   const file = e.currentTarget.files?.[0];
                   e.currentTarget.value = "";
@@ -232,6 +242,7 @@ function GalleryTab({
   judge,
   busy,
   reviewing,
+  photosOpen,
   onReview,
   onDelete,
 }: {
@@ -241,6 +252,7 @@ function GalleryTab({
   judge: boolean;
   busy: Record<string, "upload" | "delete">;
   reviewing: Record<string, true>;
+  photosOpen: boolean;
   onReview: (s: SubmissionWithRefs, status: SubmissionStatus) => void;
   onDelete: (s: SubmissionWithRefs) => void;
 }) {
@@ -269,7 +281,7 @@ function GalleryTab({
               {me && s.fk_team_id === me.fk_team_id && (
                 <DeletePhotoButton
                   label={`Delete photo for ${item?.item_name ?? "this item"}`}
-                  disabled={s.fk_item_id ? !!busy[s.fk_item_id] : false}
+                  disabled={(s.fk_item_id ? !!busy[s.fk_item_id] : false) || !photosOpen}
                   onClick={() => onDelete(s)}
                 />
               )}
@@ -413,6 +425,187 @@ function ScoresTab({
   );
 }
 
+function minuteFields(strategy: string, active: string, grace: string): HuntDurations | null {
+  const strategyMinutes = parseMinuteInput(strategy);
+  const activeMinutes = parseMinuteInput(active);
+  const graceMinutes = parseMinuteInput(grace);
+  if (strategyMinutes == null || activeMinutes == null || graceMinutes == null) return null;
+  return { strategyMinutes, activeMinutes, graceMinutes };
+}
+
+function HuntClockBanner({
+  clock,
+  judge,
+  onSave,
+  onStart,
+  onReset,
+}: {
+  clock: ReturnType<typeof useHunt>["huntClock"];
+  judge: boolean;
+  onSave: (d: HuntDurations) => Promise<string | null>;
+  onStart: (d: HuntDurations) => Promise<string | null>;
+  onReset: () => void;
+}) {
+  const [draft, setDraft] = useState<{ strategy: string; active: string; grace: string } | null>(null);
+  const [formErr, setFormErr] = useState("");
+  const [pending, setPending] = useState<"save" | "start" | null>(null);
+  const strategy = draft?.strategy ?? String(clock.strategyMinutes);
+  const active = draft?.active ?? String(clock.activeMinutes);
+  const grace = draft?.grace ?? String(clock.graceMinutes);
+  const edit = (part: "strategy" | "active" | "grace", value: string) => {
+    setDraft({
+      strategy: part === "strategy" ? value : strategy,
+      active: part === "active" ? value : active,
+      grace: part === "grace" ? value : grace,
+    });
+  };
+
+  const paint = clock.background ? { background: clock.background, color: clock.text ?? undefined } : undefined;
+  const className = "clock"
+    + (!clock.ready || clock.phase === "waiting" ? " clock-wait" : "")
+    + (clock.phase === "closed" ? " clock-over" : "");
+
+  const run = async (kind: "save" | "start") => {
+    if (pending) return;
+    const fields = minuteFields(strategy, active, grace);
+    const invalid = fields == null
+      ? "Enter whole minutes for each period."
+      : durationFieldError(fields);
+    if (!fields || invalid) {
+      setFormErr(invalid ?? "Enter whole minutes for each period.");
+      return;
+    }
+    setPending(kind);
+    setFormErr("");
+    try {
+      const message = await (kind === "save" ? onSave(fields) : onStart(fields));
+      if (message == null || message === TIMING_CONFLICT || message === HUNT_ALREADY_STARTED) {
+        setDraft(null);
+      }
+      setFormErr(message ?? "");
+    } finally {
+      setPending(null);
+    }
+  };
+
+  const controls = judge && clock.ready ? (
+    <div className="clock-panel">
+      {clock.started ? (
+        <>
+          <p className="note">Timing is locked while the clock is running.</p>
+          <div className="mins">
+            <label>Starting strategy
+              <input value={clock.strategyMinutes} disabled />
+            </label>
+            <label>Active hunt
+              <input value={clock.activeMinutes} disabled />
+            </label>
+            <label>Final submissions
+              <input value={clock.graceMinutes} disabled />
+            </label>
+          </div>
+          <div className="clock-actions">
+            <button type="button" className="alt" onClick={onReset}>Reset clock</button>
+          </div>
+        </>
+      ) : (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void run("save");
+          }}
+        >
+          <div className="mins">
+            <label>Starting strategy
+              <input
+                inputMode="numeric"
+                min={0}
+                max={1440}
+                value={strategy}
+                onChange={(e) => edit("strategy", e.target.value)}
+              />
+            </label>
+            <label>Active hunt
+              <input
+                inputMode="numeric"
+                min={1}
+                max={1440}
+                value={active}
+                onChange={(e) => edit("active", e.target.value)}
+              />
+            </label>
+            <label>Final submissions
+              <input
+                inputMode="numeric"
+                min={0}
+                max={1440}
+                value={grace}
+                onChange={(e) => edit("grace", e.target.value)}
+              />
+            </label>
+          </div>
+          <div className="err">{formErr}</div>
+          <div className="clock-actions">
+            <button type="submit" className="alt" disabled={pending != null}>
+              {pending === "save" ? "Saving…" : "Save"}
+            </button>
+            <button type="button" disabled={pending != null} onClick={() => void run("start")}>
+              {pending === "start" ? "Starting…" : "Start"}
+            </button>
+          </div>
+        </form>
+      )}
+    </div>
+  ) : null;
+
+  return (
+    <>
+    <section className={className} style={paint} role="timer" aria-live="off">
+      {!clock.ready && <p className="phase">{clock.error || "Loading the hunt clock…"}</p>}
+      {clock.ready && clock.phase === "waiting" && (
+        <>
+          <p className="phase">Waiting for judge to start the hunt</p>
+          <div className="schedule">
+            <div><span>Starting strategy</span><span>{clock.strategyMinutes} minutes</span></div>
+            <div><span>Active hunt</span><span>{clock.activeMinutes} minutes</span></div>
+            <div><span>Final submissions</span><span>{clock.graceMinutes} minutes</span></div>
+          </div>
+          <p>Photos can be sent during the active hunt and the final submission period.</p>
+        </>
+      )}
+      {clock.ready && clock.phase === "strategy" && (
+        <>
+          <p className="phase">Starting strategy</p>
+          <p className="time">{clock.timeLabel}</p>
+          <p>Photos open when this reaches zero.</p>
+        </>
+      )}
+      {clock.ready && clock.phase === "active" && (
+        <>
+          <p className="phase">Active hunt</p>
+          <p className="time">{clock.timeLabel}</p>
+          <p>Photos are open.</p>
+        </>
+      )}
+      {clock.ready && clock.phase === "grace" && (
+        <>
+          <p className="phase">Final submissions</p>
+          <p className="time">{clock.timeLabel}</p>
+          <p>Last chance to send photos.</p>
+        </>
+      )}
+      {clock.ready && clock.phase === "closed" && (
+        <>
+          <p className="phase">Hunt over</p>
+          <p>Photo submissions are closed.</p>
+        </>
+      )}
+    </section>
+    {controls}
+    </>
+  );
+}
+
 function App(): ReactNode {
   const h = useHunt();
   const [tab, setTab] = useState<Tab>("hunt");
@@ -423,6 +616,8 @@ function App(): ReactNode {
   );
   const [pendingLeave, setPendingLeave] = useState(false);
   const [showRules, setShowRules] = useState(false);
+  const [pendingReset, setPendingReset] = useState(false);
+  const [resetting, setResetting] = useState(false);
 
   useDismissToast(toast, setToast);
 
@@ -445,7 +640,7 @@ function App(): ReactNode {
     void h.upload(item, file).then(
       (e) => {
         if (!e) setToast(`Photo sent for “${item.item_name}”`);
-        else if (e === CONNECTION_UNSURE) setToast(e);
+        else if (e === CONNECTION_UNSURE || e === SUBMISSIONS_CLOSED) setToast(e);
         else setToast("Upload failed: " + e);
       },
       () => setToast("Upload failed: Couldn’t save that photo. Try again."),
@@ -471,11 +666,28 @@ function App(): ReactNode {
     setPendingLeave(false);
     setPendingDelete(null);
     setShowRules(false);
+    setPendingReset(false);
     setJudgeForm(false);
     setTab("hunt");
     void h.leave().then((e) => {
       if (e) setToast(e);
     });
+  };
+
+  const confirmReset = () => {
+    if (resetting) return;
+    setResetting(true);
+    void h.resetHunt().then(
+      (e) => {
+        setResetting(false);
+        setPendingReset(false);
+        if (e) setToast(e);
+      },
+      () => {
+        setResetting(false);
+        setToast("Couldn’t reset the hunt clock. Try again.");
+      },
+    );
   };
 
   const onReview = async (s: SubmissionWithRefs, status: SubmissionStatus) => {
@@ -491,18 +703,33 @@ function App(): ReactNode {
       h.setErr("");
       setJudgeForm(v);
     };
+    const clock = (
+      <HuntClockBanner
+        clock={h.huntClock}
+        judge={false}
+        onSave={h.saveHuntTiming}
+        onStart={h.startHunt}
+        onReset={() => setPendingReset(true)}
+      />
+    );
     return judgeForm ? (
-      <JudgeScreen
-        err={h.err}
-        onLogin={h.judgeLogin}
-        onBack={() => switchForm(false)}
-      />
+      <>
+        {clock}
+        <JudgeScreen
+          err={h.err}
+          onLogin={h.judgeLogin}
+          onBack={() => switchForm(false)}
+        />
+      </>
     ) : (
-      <JoinScreen
-        err={h.err}
-        onJoin={h.join}
-        onJudge={() => switchForm(true)}
-      />
+      <>
+        {clock}
+        <JoinScreen
+          err={h.err}
+          onJoin={h.join}
+          onJudge={() => switchForm(true)}
+        />
+      </>
     );
   }
 
@@ -543,6 +770,13 @@ function App(): ReactNode {
           </button>
         </div>
       </header>
+      <HuntClockBanner
+        clock={h.huntClock}
+        judge={h.judge}
+        onSave={h.saveHuntTiming}
+        onStart={h.startHunt}
+        onReset={() => setPendingReset(true)}
+      />
       <nav>
         {tabs.map(([k, label]) => (
           <button
@@ -562,6 +796,7 @@ function App(): ReactNode {
             subs={h.subs}
             me={me}
             busy={h.busy}
+            photosOpen={h.huntClock.open}
             onFile={onFile}
             onDelete={onDelete}
           />
@@ -574,6 +809,7 @@ function App(): ReactNode {
             judge={h.judge}
             busy={h.busy}
             reviewing={h.reviewing}
+            photosOpen={h.huntClock.open}
             onReview={onReview}
             onDelete={onDelete}
           />
@@ -596,7 +832,7 @@ function App(): ReactNode {
               >
                 Cancel
               </button>
-              <button type="button" className="danger" onClick={confirmDelete}>
+              <button type="button" className="danger" onClick={confirmDelete} disabled={!h.huntClock.open}>
                 Delete
               </button>
             </>
@@ -607,6 +843,27 @@ function App(): ReactNode {
               ? `This removes the photo for ${pendingName}.`
               : "This removes the photo."}{" "}
             You can add another one later.
+          </p>
+        </Dialog>
+      )}
+      {pendingReset && (
+        <Dialog
+          title="Reset the hunt clock?"
+          titleId="reset-title"
+          onClose={() => { if (!resetting) setPendingReset(false); }}
+          actions={
+            <>
+              <button type="button" className="alt" disabled={resetting} onClick={() => setPendingReset(false)}>
+                Cancel
+              </button>
+              <button type="button" disabled={resetting} onClick={confirmReset}>
+                {resetting ? "Resetting…" : "Reset clock"}
+              </button>
+            </>
+          }
+        >
+          <p>
+            This stops the clock, unlocks the timing settings, and closes submissions. Photos already sent stay in the hunt.
           </p>
         </Dialog>
       )}
@@ -633,7 +890,7 @@ function App(): ReactNode {
       )}
       {showRules && (
         <Dialog
-          title="Rules"
+          title="Scavenger Hunt Rules"
           titleId="rules-title"
           cardClassName="confirm-scroll"
           onClose={() => setShowRules(false)}
@@ -648,8 +905,33 @@ function App(): ReactNode {
           }
         >
           <p>
-            Rules content will go here. No game rules were found in the project
-            yet—paste the official rules when ready.
+          NUMBER ONE: THE DECISION OF THE JUDGES IS FINAL!!
+This is a 2 hour scavenger hunt.
+All teams will have 5 minutes to strategize before the timer starts.
+One member of the team must be visible and identifiable in every photo submitted
+Some items need to be actually brought back with you, designated as IRL, for judging and point approval. Each team is responsible for noting WHICH ONES THESE ARE, if you didn’t notice - NO POINTS!
+You can submit a photo of your IRL item, but the item must be presented to the judges before time has expired.
+The app will stop taking submissions after 2 hours have transpired. IRL (physical) must be in possession of the judges no later than 5 minutes after the 2 hours timer ends.
+NO exceptions, NO excuses.
+All teams may encounter obstacles, such as no cell service, no wifi, traffic jams, or any other issues that may arise resulting in items not being submitted on time. It is the responsibility of every team to plan for and ensure that these hurdles are overcome and submissions of items remain timely.
+Plan to come back before the time transpires so you can avoid not being able to get something submitted in time.
+There will be a 5 minute allotment when the timer ends to allow IRL items to be submitted to the judges. Any items not received and in the possession of the judges by the end of the 5 minutes will not be counted
+Some of the items are riddles. EVERYONE IS ON THEIR HONOR to NOT USE their devices in order to solve these riddles. If you feel you MUST CHEAT. That is on you… 
+You ARE allowed to ask strangers, other groups, etc. for answers to the riddles. So you are not COMPLETELY cut off from options!
+Once you have figured out the riddle, you MUST get an IRL or photo of the answer to the riddle and submit it in order for points to be given for the clue.
+Teams ARE allowed to purchase some of the items needed for points, but this SHOULD NOT exceed a total of $25 for the entire team and the amount spent will be estimated by the judges if no receipts are provided. Any item deemed over the $25 limit will be subtracted from the team score.
+A single photo can be used for up to THREE (3) clues, as long as ALL terms are met for ALL clues represented. The photo must be uploaded using the app for EVERY clue to which it applies in order to receive those points.
+Tech support available for the app @ 314.566.8599
+If you have SOMEHOW logged into the INCORRECT team, you will find an “X” in the upper right corner that when tapped, will let you leave the current team and reconnect.
+You can leave and reenter the app as many times as you need to, although why, I wouldn’t know…
+Only you and your teammates see your photos, clues, progress and score.
+NO password resets will be allowed once the scavenger hunt timer has begun.
+DO NOT share your team's password with any other team as they will then be able to access your team and its progress in the hunt… Unless that is your intention!
+You can see of list of all players logged into the app using the “people” icon in the upper right corner. 
+If you can’t figure out how to close something, or go back, look for a  large black or white “X” icon somewhere on the screen. It will normally be in an upper right corner, possibly another corner, or just generally sitting on the screen somewhere. Click it.
+Time left in the hunt will count down in the app. THIS IS THE OFFICIAL SCAVENGER HUNT TIME. NO EXCEPTIONS. THE APP WILL STOP TAKING SUBMISSIONS when the 2 hour timer has expired.
+You can find these rules by clicking on the question mark “?” in the upper right hand corner of the app. Again, look for the “X” in the corner to close the rules.
+
           </p>
         </Dialog>
       )}

@@ -14,6 +14,31 @@ export type Database = {
   }
   public: {
     Tables: {
+      hunt: {
+        Row: {
+          active_minutes: number
+          grace_minutes: number
+          hunt_id: number
+          started_at: string | null
+          strategy_minutes: number
+        }
+        ComputedFields: never
+        Insert: {
+          active_minutes?: number
+          grace_minutes?: number
+          hunt_id?: number
+          started_at?: string | null
+          strategy_minutes?: number
+        }
+        Update: {
+          active_minutes?: number
+          grace_minutes?: number
+          hunt_id?: number
+          started_at?: string | null
+          strategy_minutes?: number
+        }
+        Relationships: []
+      }
       items: {
         Row: {
           item_id: string
@@ -188,6 +213,20 @@ export type Database = {
       [_ in never]: never
     }
     Functions: {
+      hunt_state: {
+        Args: Record<PropertyKey, never>
+        Returns: {
+          active_minutes: number
+          grace_minutes: number
+          server_now: string
+          started_at: string | null
+          strategy_minutes: number
+        }[]
+      }
+      hunt_submissions_open: {
+        Args: Record<PropertyKey, never>
+        Returns: boolean
+      }
       is_judge: { Args: Record<PropertyKey, never>; Returns: boolean }
       is_member: { Args: Record<PropertyKey, never>; Returns: boolean }
       join_team: {
