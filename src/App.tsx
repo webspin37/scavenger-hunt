@@ -148,12 +148,99 @@ function DeletePhotoButton({
       type="button"
       className="del"
       aria-label={label}
+      title={label}
       disabled={disabled}
       onClick={onClick}
     >
-      <span aria-hidden="true">×</span>
+      <IconTrash />
     </button>
   );
+}
+
+function IconSvg({ children }: { children: ReactNode }) {
+  return (
+    <svg
+      className="btn-icon"
+      width="20"
+      height="20"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      {children}
+    </svg>
+  );
+}
+
+function IconCamera() {
+  return (
+    <IconSvg>
+      <path d="M4 8h3l2-2h6l2 2h3v11H4z" />
+      <circle cx="12" cy="13" r="3.5" />
+    </IconSvg>
+  );
+}
+
+function IconVideo() {
+  return (
+    <IconSvg>
+      <rect x="3" y="6" width="12" height="12" rx="2" />
+      <path d="M15 10.5 21 7v10l-6-3.5z" />
+    </IconSvg>
+  );
+}
+
+function IconCheckbox({ checked }: { checked: boolean }) {
+  return (
+    <IconSvg>
+      <rect x="4" y="4" width="16" height="16" rx="3" />
+      {checked ? <path d="m8 12 2.8 2.8L16.5 9" /> : null}
+    </IconSvg>
+  );
+}
+
+function IconTrash() {
+  return (
+    <IconSvg>
+      <path d="M4 7h16" />
+      <path d="M9 7V5h6v2" />
+      <path d="M7 7v12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2V7" />
+      <path d="M10 11v6M14 11v6" />
+    </IconSvg>
+  );
+}
+
+function IconSpinner() {
+  return (
+    <IconSvg>
+      <path d="M12 3a9 9 0 1 1-9 9" />
+    </IconSvg>
+  );
+}
+
+type ItemStatusTone = "idle" | "pending" | "ok" | "bad";
+
+function itemClosedStatus(s: SubmissionWithRefs | undefined): {
+  label: string;
+  tone: ItemStatusTone;
+} {
+  if (!s || s.submission_status == null || s.submission_status === STATUS.notStarted) {
+    return { label: "Not completed", tone: "idle" };
+  }
+  if (s.submission_status === STATUS.submitted) {
+    return { label: "Awaiting approval", tone: "pending" };
+  }
+  if (s.submission_status === STATUS.accepted) {
+    return { label: "Approved", tone: "ok" };
+  }
+  if (s.submission_status === STATUS.rejected) {
+    return { label: "Rejected", tone: "bad" };
+  }
+  return { label: "Not completed", tone: "idle" };
 }
 
 function HuntTab({
@@ -164,7 +251,7 @@ function HuntTab({
   photosOpen,
   onFile,
   onVideo,
-  onCheckOff,
+  onToggleCheckOff,
   onDelete,
 }: {
   items: Item[];
@@ -174,7 +261,7 @@ function HuntTab({
   photosOpen: boolean;
   onFile: (i: Item, file: File) => void;
   onVideo: (i: Item, file: File) => void;
-  onCheckOff: (i: Item) => void;
+  onToggleCheckOff: (i: Item, s: SubmissionWithRefs | undefined) => void;
   onDelete: (s: SubmissionWithRefs) => void;
 }) {
   const mine = new Map(
@@ -216,6 +303,28 @@ function HuntTab({
             : kind === "video"
               ? "A judge rejected this video. Try again."
               : "A judge rejected this photo. Try again.";
+        const closedStatus = itemClosedStatus(s);
+        const photoLabel =
+          itemBusy === "upload"
+            ? `Uploading photo for ${i.item_name}`
+            : canReplace && kind === "photo"
+              ? `Replace photo for ${i.item_name}`
+              : `Add photo for ${i.item_name}`;
+        const videoLabel =
+          itemBusy === "upload"
+            ? `Uploading video for ${i.item_name}`
+            : canReplace && kind === "video"
+              ? `Replace video for ${i.item_name}`
+              : `Add video for ${i.item_name}`;
+        const checkedOff = kind === "checkoff" && !!s;
+        const checkBusy = itemBusy === "checkoff" || (checkedOff && itemBusy === "delete");
+        const checkLabel = checkBusy
+          ? checkedOff
+            ? `Clearing checkoff for ${i.item_name}`
+            : `Saving checkoff for ${i.item_name}`
+          : checkedOff
+            ? `Clear checkoff for ${i.item_name}`
+            : `Mark ${i.item_name} complete`;
         return (
           <div key={i.item_id} className={"item" + (ok ? " done" : "")}>
             <div className="badge">{ok ? "✓" : i.item_points}</div>
@@ -224,20 +333,20 @@ function HuntTab({
               <div className="note">
                 {i.item_points} points · {i.item_type}
                 {uploadedBy ? ` · by ${uploadedBy}` : ""}
-                {accepted ? " · Accepted" : ""}
-                {ok && kind === "checkoff" ? " · Checked off" : ""}
+                {!closed && accepted ? " · Accepted" : ""}
+                {!closed && ok && kind === "checkoff" ? " · Checked off" : ""}
               </div>
-              {s?.submission_status === STATUS.rejected && (
+              {!closed && s?.submission_status === STATUS.rejected && (
                 <div className="bad">{rejectLabel}</div>
               )}
             </div>
             {kind === "photo" && media && (
               <div className="thumb-wrap">
                 <img className="thumb" src={media} alt="" />
-                {!accepted && (
+                {!closed && !accepted && (
                   <DeletePhotoButton
                     label={`Delete photo for ${i.item_name}`}
-                    disabled={!!itemBusy || closed}
+                    disabled={!!itemBusy}
                     onClick={() => onDelete(s!)}
                   />
                 )}
@@ -246,111 +355,94 @@ function HuntTab({
             {kind === "video" && media && (
               <div className="thumb-wrap is-video">
                 <video className="thumb" src={media} muted playsInline />
-                {!accepted && (
+                {!closed && !accepted && (
                   <DeletePhotoButton
                     label={`Delete video for ${i.item_name}`}
-                    disabled={!!itemBusy || closed}
+                    disabled={!!itemBusy}
                     onClick={() => onDelete(s!)}
                   />
                 )}
               </div>
             )}
-            {kind === "checkoff" && s && !accepted && (
-              <button
-                type="button"
-                className="alt sm"
-                disabled={!!itemBusy || closed}
-                aria-label={`Remove checkoff for ${i.item_name}`}
-                onClick={() => onDelete(s)}
+            {closed ? (
+              <span
+                className={`item-status is-${closedStatus.tone}`}
+                title={closedStatus.label}
+                aria-label={`${i.item_name}: ${closedStatus.label}`}
               >
-                {itemBusy === "delete" ? "Removing…" : "Undo"}
-              </button>
-            )}
-            {!accepted && (
-              <div className="item-actions">
-                {showCheckoff && (
-                  <button
-                    type="button"
-                    className={"sm" + (s && kind !== "checkoff" ? " alt" : "")}
-                    disabled={!!itemBusy || closed}
-                    onClick={() => onCheckOff(i)}
-                  >
-                    {itemBusy === "checkoff"
-                      ? "Saving…"
-                      : closed
-                        ? "Closed"
-                        : "Mark complete"}
-                  </button>
-                )}
-                {showPhoto && (
-                  <label
-                    className={
-                      "file sm" +
-                      (s ? " alt" : "") +
-                      (itemBusy || closed ? " is-busy" : "")
-                    }
-                  >
-                    {itemBusy === "delete"
-                      ? "Deleting…"
-                      : itemBusy === "upload"
-                        ? "Uploading…"
-                        : closed
-                          ? "Closed"
-                          : canReplace && kind === "photo"
-                            ? "Replace"
-                            : "Add photo"}
-                    <input
-                      type="file"
-                      accept="image/*"
-                      aria-label={
-                        canReplace && kind === "photo"
-                          ? `Replace photo for ${i.item_name}`
-                          : `Add photo for ${i.item_name}`
+                {closedStatus.label}
+              </span>
+            ) : (
+              !accepted && (
+                <div className="item-actions">
+                  {showCheckoff && (
+                    <button
+                      type="button"
+                      className={
+                        "icon-btn" +
+                        (checkedOff ? " is-current" : " alt") +
+                        (checkBusy ? " is-loading" : "")
                       }
-                      disabled={!!itemBusy || closed}
-                      onChange={(e) => {
-                        const file = e.currentTarget.files?.[0];
-                        e.currentTarget.value = "";
-                        if (file) onFile(i, file);
-                      }}
-                    />
-                  </label>
-                )}
-                {showVideo && (
-                  <label
-                    className={
-                      "file sm" +
-                      (s ? " alt" : "") +
-                      (itemBusy || closed ? " is-busy" : "")
-                    }
-                  >
-                    {itemBusy === "delete"
-                      ? "Deleting…"
-                      : itemBusy === "upload"
-                        ? "Uploading…"
-                        : closed
-                          ? "Closed"
-                          : canReplace && kind === "video"
-                            ? "Replace"
-                            : "Add video"}
-                    <input
-                      type="file"
-                      accept={VIDEO_ACCEPT}
-                      aria-label={
-                        canReplace && kind === "video"
-                          ? `Replace video for ${i.item_name}`
-                          : `Add video for ${i.item_name}`
+                      disabled={!!itemBusy}
+                      aria-label={checkLabel}
+                      title={checkLabel}
+                      aria-pressed={checkedOff}
+                      aria-busy={checkBusy || undefined}
+                      onClick={() => onToggleCheckOff(i, s)}
+                    >
+                      {checkBusy ? <IconSpinner /> : <IconCheckbox checked={checkedOff} />}
+                    </button>
+                  )}
+                  {showPhoto && (
+                    <label
+                      className={
+                        "file icon-btn" +
+                        (kind === "photo" ? " is-current" : " alt") +
+                        (itemBusy ? " is-busy" : "") +
+                        (itemBusy === "upload" ? " is-loading" : "")
                       }
-                      disabled={!!itemBusy || closed}
-                      onChange={(e) => {
-                        const file = e.currentTarget.files?.[0];
-                        e.currentTarget.value = "";
-                        if (file) onVideo(i, file);
-                      }}
-                    />
-                  </label>
-                )}
-              </div>
+                      title={photoLabel}
+                    >
+                      {itemBusy === "upload" ? <IconSpinner /> : <IconCamera />}
+                      <input
+                        type="file"
+                        accept="image/*"
+                        aria-label={photoLabel}
+                        disabled={!!itemBusy}
+                        onChange={(e) => {
+                          const file = e.currentTarget.files?.[0];
+                          e.currentTarget.value = "";
+                          if (file) onFile(i, file);
+                        }}
+                      />
+                    </label>
+                  )}
+                  {showVideo && (
+                    <label
+                      className={
+                        "file icon-btn" +
+                        (kind === "video" ? " is-current" : " alt") +
+                        (itemBusy ? " is-busy" : "") +
+                        (itemBusy === "upload" ? " is-loading" : "")
+                      }
+                      title={videoLabel}
+                    >
+                      {itemBusy === "upload" ? <IconSpinner /> : <IconVideo />}
+                      <input
+                        type="file"
+                        accept={VIDEO_ACCEPT}
+                        aria-label={videoLabel}
+                        disabled={!!itemBusy}
+                        onChange={(e) => {
+                          const file = e.currentTarget.files?.[0];
+                          e.currentTarget.value = "";
+                          if (file) onVideo(i, file);
+                        }}
+                      />
+                    </label>
+                  )}
+                </div>
+              )
             )}
           </div>
         );
@@ -862,7 +954,18 @@ function App(): ReactNode {
     );
   };
 
-  const onCheckOff = (item: Item) => {
+  const onToggleCheckOff = (item: Item, s: SubmissionWithRefs | undefined) => {
+    if (s && mediaKind(s.photo_path) === "checkoff") {
+      void h.removePhoto(s).then(
+        (e) => {
+          if (!e) setToast(`Cleared checkoff for “${item.item_name}”`);
+          else if (e === CONNECTION_UNSURE || e === SUBMISSIONS_CLOSED) setToast(e);
+          else setToast(e);
+        },
+        () => setToast("Couldn’t clear that checkoff. Try again."),
+      );
+      return;
+    }
     void h.checkOff(item).then(
       (e) => {
         if (!e) setToast(`Marked complete: “${item.item_name}”`);
@@ -1045,7 +1148,7 @@ function App(): ReactNode {
             photosOpen={h.huntClock.open}
             onFile={onFile}
             onVideo={onVideo}
-            onCheckOff={onCheckOff}
+            onToggleCheckOff={onToggleCheckOff}
             onDelete={onDelete}
           />
         )}
