@@ -738,7 +738,7 @@ function HeaderCountdown({ clock }: { clock: HuntClockState }) {
 }
 
 function timingSummary(clock: HuntClockState): string {
-  return `Strategy ${clock.strategyMinutes} · Hunt ${clock.activeMinutes} · Final ${clock.graceMinutes}`;
+  return `Strategic Planning: ${clock.strategyMinutes} · Active Hunt: ${clock.activeMinutes} · Final Submissions: ${clock.graceMinutes}`;
 }
 
 function HuntClockBanner({
@@ -893,19 +893,19 @@ function TimingSettingsDialog({
           : "Enter whole minutes for each period, then save."}
       </p>
       <div className="mins timing-modal-mins">
-        <label>Strategy
+        <label>Strategic Planning
           <input
             className="mins-input"
             inputMode="numeric"
             pattern="[0-9]*"
-            maxLength={4}
+            maxLength={10}
             autoComplete="off"
             value={strategy}
             disabled={locked || pending != null}
             onChange={(e) => edit(setStrategy, e.target.value)}
           />
         </label>
-        <label>Hunt
+        <label>Active Hunt
           <input
             className="mins-input"
             inputMode="numeric"
@@ -917,7 +917,7 @@ function TimingSettingsDialog({
             onChange={(e) => edit(setActive, e.target.value)}
           />
         </label>
-        <label>Final
+        <label>Final Submissions
           <input
             className="mins-input"
             inputMode="numeric"
@@ -1169,13 +1169,13 @@ function App(): ReactNode {
         style={headerClockStyle(h.huntClock)}
       >
         <div className="header-brand">
-          <h1>Scavenger Hunt</h1>
           <p>
-            {me
+           <strong>Howell Annual Scavenger Hunt</strong>
+          </p>
+          <h1> {me
               ? `${me.player_name} · Team ${me.teams?.team_name ?? ""}`
               : "Judge view"}
-            {me && h.judge ? " · Judge" : ""}
-          </p>
+            {me && h.judge ? " · Judge" : ""}</h1>
         </div>
         <HeaderCountdown clock={h.huntClock} />
         <div className="header-actions">
