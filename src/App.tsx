@@ -14,7 +14,6 @@ import {
 } from "./hunt-clock";
 import {
   CONNECTION_UNSURE,
-  HUNT_ALREADY_STARTED,
   TIMING_CONFLICT,
   VIDEO_MIME_TYPES,
   useHunt,
@@ -218,6 +217,31 @@ function IconSpinner() {
   return (
     <IconSvg>
       <path d="M12 3a9 9 0 1 1-9 9" />
+    </IconSvg>
+  );
+}
+
+function IconPlay() {
+  return (
+    <IconSvg>
+      <path d="M8 5.5v13l11-6.5z" fill="currentColor" stroke="none" />
+    </IconSvg>
+  );
+}
+
+function IconPause() {
+  return (
+    <IconSvg>
+      <path d="M8 5h3v14H8zM13 5h3v14h-3z" fill="currentColor" stroke="none" />
+    </IconSvg>
+  );
+}
+
+function IconPencil() {
+  return (
+    <IconSvg>
+      <path d="M4 20h4.5L19 9.5 14.5 5 4 15.5V20z" />
+      <path d="m13.5 6.5 4 4" />
     </IconSvg>
   );
 }
@@ -713,51 +737,90 @@ function HeaderCountdown({ clock }: { clock: HuntClockState }) {
   );
 }
 
+function timingSummary(clock: HuntClockState): string {
+  return `Strategy ${clock.strategyMinutes} · Hunt ${clock.activeMinutes} · Final ${clock.graceMinutes}`;
+}
+
 function HuntClockBanner({
   clock,
   judge,
-  onSave,
-  onStart,
-  onReset,
-  onPause,
-  onResume,
+  onEditTiming,
 }: {
   clock: HuntClockState;
   judge: boolean;
-  onSave: (d: HuntDurations) => Promise<string | null>;
-  onStart: (d: HuntDurations) => Promise<string | null>;
-  onReset: () => void;
-  onPause: () => Promise<string | null>;
-  onResume: () => Promise<string | null>;
+  onEditTiming?: () => void;
 }) {
-  const [draft, setDraft] = useState<{ strategy: string; active: string; grace: string } | null>(null);
+  if (!clock.ready) {
+    return clock.error ? (
+      <div className="clock-note">
+        <p className="err">{clock.error}</p>
+      </div>
+    ) : null;
+  }
+
+  const showPencil = judge && !!onEditTiming;
+  const summary = timingSummary(clock);
+
+  return (
+    <div className="clock-note">
+      <div className="timing-summary-row">
+        <p className="timing-summary" aria-label={summary}>
+          {summary}
+        </p>
+        {showPencil && (
+          <button
+            type="button"
+            className="timing-edit"
+            onClick={onEditTiming}
+            aria-label="Edit hunt timing"
+            title="Edit hunt timing"
+          >
+            <IconPencil />
+          </button>
+        )}
+      </div>
+      {clock.phase === "waiting" && (
+        <p className="note">Waiting for judge to start the hunt</p>
+      )}
+      {clock.paused && (
+        <p className="note">The hunt is temporarily paused. Photos are closed until a judge resumes.</p>
+      )}
+    </div>
+  );
+}
+
+function TimingSettingsDialog({
+  clock,
+  onSave,
+  onReset,
+  onClose,
+}: {
+  clock: HuntClockState;
+  onSave: (d: HuntDurations) => Promise<string | null>;
+  onReset: () => Promise<string | null>;
+  onClose: () => void;
+}) {
+  const locked = clock.started;
+  const [strategy, setStrategy] = useState(String(clock.strategyMinutes));
+  const [active, setActive] = useState(String(clock.activeMinutes));
+  const [grace, setGrace] = useState(String(clock.graceMinutes));
   const [formErr, setFormErr] = useState("");
-  const [pending, setPending] = useState<"save" | "start" | "pause" | "resume" | null>(null);
-  const strategy = draft?.strategy ?? String(clock.strategyMinutes);
-  const active = draft?.active ?? String(clock.activeMinutes);
-  const grace = draft?.grace ?? String(clock.graceMinutes);
-  const edit = (part: "strategy" | "active" | "grace", value: string) => {
-    setDraft({
-      strategy: part === "strategy" ? value : strategy,
-      active: part === "active" ? value : active,
-      grace: part === "grace" ? value : grace,
-    });
+  const [pending, setPending] = useState<"save" | "reset" | null>(null);
+
+  useEffect(() => {
+    setStrategy(String(clock.strategyMinutes));
+    setActive(String(clock.activeMinutes));
+    setGrace(String(clock.graceMinutes));
+  }, [clock.strategyMinutes, clock.activeMinutes, clock.graceMinutes, clock.started]);
+
+  const edit = (setter: (value: string) => void, value: string) => {
+    if (locked) return;
+    if (value !== "" && !/^\d{1,4}$/.test(value)) return;
+    setter(value);
   };
 
-  const runPauseAction = async (kind: "pause" | "resume") => {
-    if (pending) return;
-    setPending(kind);
-    setFormErr("");
-    try {
-      const message = await (kind === "pause" ? onPause() : onResume());
-      setFormErr(message ?? "");
-    } finally {
-      setPending(null);
-    }
-  };
-
-  const run = async (kind: "save" | "start") => {
-    if (pending) return;
+  const save = async () => {
+    if (pending || locked) return;
     const fields = minuteFields(strategy, active, grace);
     const invalid = fields == null
       ? "Enter whole minutes for each period."
@@ -766,139 +829,109 @@ function HuntClockBanner({
       setFormErr(invalid ?? "Enter whole minutes for each period.");
       return;
     }
-    setPending(kind);
+    setPending("save");
     setFormErr("");
     try {
-      const message = await (kind === "save" ? onSave(fields) : onStart(fields));
-      if (message == null || message === TIMING_CONFLICT || message === HUNT_ALREADY_STARTED) {
-        setDraft(null);
+      const message = await onSave(fields);
+      if (message == null) {
+        onClose();
+        return;
       }
-      setFormErr(message ?? "");
+      if (message === TIMING_CONFLICT) {
+        setStrategy(String(clock.strategyMinutes));
+        setActive(String(clock.activeMinutes));
+        setGrace(String(clock.graceMinutes));
+      }
+      setFormErr(message);
     } finally {
       setPending(null);
     }
   };
 
-  const waitingNote = clock.ready && clock.phase === "waiting" ? (
-    <div className="clock-note">
-      {!clock.error && (
-        <>
-          <p className="note">Waiting for judge to start the hunt</p>
-          <div className="schedule">
-            <div><span>Starting strategy</span><span>{clock.strategyMinutes} minutes</span></div>
-            <div><span>Active hunt</span><span>{clock.activeMinutes} minutes</span></div>
-            <div><span>Final submissions</span><span>{clock.graceMinutes} minutes</span></div>
-          </div>
-          <p className="note">Photos can be sent during the active hunt. The final submission period runs after photos close.</p>
-        </>
-      )}
-      {clock.error && <p className="err">{clock.error}</p>}
-    </div>
-  ) : null;
-
-  const pausedNote = clock.ready && clock.paused ? (
-    <div className="clock-note">
-      <p className="note">The hunt is temporarily paused. Photos are closed until a judge resumes.</p>
-    </div>
-  ) : null;
-
-  const controls = judge && clock.ready ? (
-    <div className="clock-panel">
-      {clock.started ? (
-        <>
-          <p className="note">Timing is locked while the clock is running.</p>
-          <div className="mins">
-            <label>Starting strategy
-              <input value={clock.strategyMinutes} disabled />
-            </label>
-            <label>Active hunt
-              <input value={clock.activeMinutes} disabled />
-            </label>
-            <label>Final submissions
-              <input value={clock.graceMinutes} disabled />
-            </label>
-          </div>
-          <div className="err">{formErr}</div>
-          <div className="clock-actions">
-            {clock.paused ? (
-              <button
-                type="button"
-                disabled={pending != null}
-                onClick={() => void runPauseAction("resume")}
-              >
-                {pending === "resume" ? "Resuming…" : "Resume"}
-              </button>
-            ) : clock.phase !== "closed" ? (
-              <button
-                type="button"
-                className="alt"
-                disabled={pending != null}
-                onClick={() => void runPauseAction("pause")}
-              >
-                {pending === "pause" ? "Pausing…" : "Pause"}
-              </button>
-            ) : null}
-            <button type="button" className="alt" disabled={pending != null} onClick={onReset}>
-              Reset clock
-            </button>
-          </div>
-        </>
-      ) : (
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            void run("save");
-          }}
-        >
-          <div className="mins">
-            <label>Starting strategy
-              <input
-                inputMode="numeric"
-                min={0}
-                max={1440}
-                value={strategy}
-                onChange={(e) => edit("strategy", e.target.value)}
-              />
-            </label>
-            <label>Active hunt
-              <input
-                inputMode="numeric"
-                min={1}
-                max={1440}
-                value={active}
-                onChange={(e) => edit("active", e.target.value)}
-              />
-            </label>
-            <label>Final submissions
-              <input
-                inputMode="numeric"
-                min={0}
-                max={1440}
-                value={grace}
-                onChange={(e) => edit("grace", e.target.value)}
-              />
-            </label>
-          </div>
-          <div className="err">{formErr}</div>
-          <div className="clock-actions">
-            <button type="submit" className="alt" disabled={pending != null}>
-              {pending === "save" ? "Saving…" : "Save"}
-            </button>
-            <button type="button" disabled={pending != null} onClick={() => void run("start")}>
-              {pending === "start" ? "Starting…" : "Start"}
-            </button>
-          </div>
-        </form>
-      )}
-    </div>
-  ) : null;
+  const reset = async () => {
+    if (pending || !locked) return;
+    setPending("reset");
+    setFormErr("");
+    try {
+      const message = await onReset();
+      if (message) setFormErr(message);
+    } finally {
+      setPending(null);
+    }
+  };
 
   return (
-    <>
-      {waitingNote}
-      {pausedNote}
-      {controls}
-    </>
+    <Dialog
+      title="Hunt timing"
+      titleId="timing-title"
+      onClose={() => { if (!pending) onClose(); }}
+      actions={
+        locked ? (
+          <>
+            <button type="button" className="alt" disabled={pending != null} onClick={onClose}>
+              Close
+            </button>
+            <button type="button" disabled={pending != null} onClick={() => void reset()}>
+              {pending === "reset" ? "Resetting…" : "Reset clock"}
+            </button>
+          </>
+        ) : (
+          <>
+            <button type="button" className="alt" disabled={pending != null} onClick={onClose}>
+              Cancel
+            </button>
+            <button type="button" disabled={pending != null} onClick={() => void save()}>
+              {pending === "save" ? "Saving…" : "Save"}
+            </button>
+          </>
+        )
+      }
+    >
+      <p className="note">
+        {locked
+          ? "Timing is locked while the clock is running. Reset the clock to change these values."
+          : "Enter whole minutes for each period, then save."}
+      </p>
+      <div className="mins timing-modal-mins">
+        <label>Strategy
+          <input
+            className="mins-input"
+            inputMode="numeric"
+            pattern="[0-9]*"
+            maxLength={4}
+            autoComplete="off"
+            value={strategy}
+            disabled={locked || pending != null}
+            onChange={(e) => edit(setStrategy, e.target.value)}
+          />
+        </label>
+        <label>Hunt
+          <input
+            className="mins-input"
+            inputMode="numeric"
+            pattern="[0-9]*"
+            maxLength={4}
+            autoComplete="off"
+            value={active}
+            disabled={locked || pending != null}
+            onChange={(e) => edit(setActive, e.target.value)}
+          />
+        </label>
+        <label>Final
+          <input
+            className="mins-input"
+            inputMode="numeric"
+            pattern="[0-9]*"
+            maxLength={4}
+            autoComplete="off"
+            value={grace}
+            disabled={locked || pending != null}
+            onChange={(e) => edit(setGrace, e.target.value)}
+          />
+        </label>
+      </div>
+      <div className="err">{formErr}</div>
+    </Dialog>
   );
 }
 
@@ -912,8 +945,8 @@ function App(): ReactNode {
   );
   const [pendingLeave, setPendingLeave] = useState(false);
   const [showRules, setShowRules] = useState(false);
-  const [pendingReset, setPendingReset] = useState(false);
-  const [resetting, setResetting] = useState(false);
+  const [showTiming, setShowTiming] = useState(false);
+  const [clockPending, setClockPending] = useState<"start" | "pause" | "resume" | null>(null);
 
   useDismissToast(toast, setToast);
 
@@ -997,7 +1030,7 @@ function App(): ReactNode {
     setPendingLeave(false);
     setPendingDelete(null);
     setShowRules(false);
-    setPendingReset(false);
+    setShowTiming(false);
     setJudgeForm(false);
     setTab("hunt");
     void h.leave().then((e) => {
@@ -1005,26 +1038,83 @@ function App(): ReactNode {
     });
   };
 
-  const confirmReset = () => {
-    if (resetting) return;
-    setResetting(true);
-    void h.resetHunt().then(
-      (e) => {
-        setResetting(false);
-        setPendingReset(false);
-        if (e) setToast(e);
-      },
-      () => {
-        setResetting(false);
-        setToast("Couldn’t reset the hunt clock. Try again.");
-      },
-    );
+  const runClockAction = async (kind: "start" | "pause" | "resume") => {
+    if (clockPending) return;
+    setClockPending(kind);
+    try {
+      let message: string | null = null;
+      if (kind === "start") {
+        const fields: HuntDurations = {
+          strategyMinutes: h.huntClock.strategyMinutes,
+          activeMinutes: h.huntClock.activeMinutes,
+          graceMinutes: h.huntClock.graceMinutes,
+        };
+        const invalid = durationFieldError(fields);
+        if (invalid) {
+          setToast(invalid);
+          return;
+        }
+        message = await h.startHunt(fields);
+      } else if (kind === "pause") {
+        message = await h.pauseHunt();
+      } else {
+        message = await h.resumeHunt();
+      }
+      if (message) setToast(message);
+    } catch {
+      setToast(
+        kind === "start"
+          ? "Couldn’t start the hunt. Try again."
+          : kind === "pause"
+            ? "Couldn’t pause the hunt. Try again."
+            : "Couldn’t resume the hunt. Try again.",
+      );
+    } finally {
+      setClockPending(null);
+    }
   };
 
   const onReview = async (s: SubmissionWithRefs, status: SubmissionStatus) => {
     const e = await h.review(s, status);
     if (e) setToast(e);
   };
+
+  const judgeClockControls = h.judge && h.huntClock.ready ? (
+    !h.huntClock.started ? (
+      <button
+        type="button"
+        className={"header-x" + (clockPending === "start" ? " is-loading" : "")}
+        aria-label={clockPending === "start" ? "Starting hunt" : "Start hunt"}
+        title="Start hunt"
+        disabled={clockPending != null}
+        onClick={() => void runClockAction("start")}
+      >
+        {clockPending === "start" ? <IconSpinner /> : <IconPlay />}
+      </button>
+    ) : h.huntClock.paused ? (
+      <button
+        type="button"
+        className={"header-x" + (clockPending === "resume" ? " is-loading" : "")}
+        aria-label={clockPending === "resume" ? "Resuming hunt" : "Resume hunt"}
+        title="Resume hunt"
+        disabled={clockPending != null}
+        onClick={() => void runClockAction("resume")}
+      >
+        {clockPending === "resume" ? <IconSpinner /> : <IconPlay />}
+      </button>
+    ) : h.huntClock.phase !== "closed" ? (
+      <button
+        type="button"
+        className={"header-x" + (clockPending === "pause" ? " is-loading" : "")}
+        aria-label={clockPending === "pause" ? "Pausing hunt" : "Pause hunt"}
+        title="Pause hunt"
+        disabled={clockPending != null}
+        onClick={() => void runClockAction("pause")}
+      >
+        {clockPending === "pause" ? <IconSpinner /> : <IconPause />}
+      </button>
+    ) : null
+  ) : null;
 
   if (h.screen === "loading") return <p className="msg">Loading…</p>;
   if (h.screen === "error")
@@ -1042,17 +1132,7 @@ function App(): ReactNode {
         <HeaderCountdown clock={h.huntClock} />
       </div>
     ) : null;
-    const clock = (
-      <HuntClockBanner
-        clock={h.huntClock}
-        judge={false}
-        onSave={h.saveHuntTiming}
-        onStart={h.startHunt}
-        onReset={() => setPendingReset(true)}
-        onPause={h.pauseHunt}
-        onResume={h.resumeHunt}
-      />
-    );
+    const clock = <HuntClockBanner clock={h.huntClock} judge={false} />;
     return judgeForm ? (
       <>
         {clockBar}
@@ -1099,6 +1179,7 @@ function App(): ReactNode {
         </div>
         <HeaderCountdown clock={h.huntClock} />
         <div className="header-actions">
+          {judgeClockControls}
           <button
             type="button"
             className="header-x"
@@ -1120,11 +1201,7 @@ function App(): ReactNode {
       <HuntClockBanner
         clock={h.huntClock}
         judge={h.judge}
-        onSave={h.saveHuntTiming}
-        onStart={h.startHunt}
-        onReset={() => setPendingReset(true)}
-        onPause={h.pauseHunt}
-        onResume={h.resumeHunt}
+        onEditTiming={h.judge ? () => setShowTiming(true) : undefined}
       />
       <nav>
         {tabs.map(([k, label]) => (
@@ -1207,26 +1284,13 @@ function App(): ReactNode {
           </p>
         </Dialog>
       )}
-      {pendingReset && (
-        <Dialog
-          title="Reset the hunt clock?"
-          titleId="reset-title"
-          onClose={() => { if (!resetting) setPendingReset(false); }}
-          actions={
-            <>
-              <button type="button" className="alt" disabled={resetting} onClick={() => setPendingReset(false)}>
-                Cancel
-              </button>
-              <button type="button" disabled={resetting} onClick={confirmReset}>
-                {resetting ? "Resetting…" : "Reset clock"}
-              </button>
-            </>
-          }
-        >
-          <p>
-            This stops the clock, unlocks the timing settings, and closes submissions. Photos already sent stay in the hunt.
-          </p>
-        </Dialog>
+      {showTiming && h.judge && (
+        <TimingSettingsDialog
+          clock={h.huntClock}
+          onSave={h.saveHuntTiming}
+          onReset={h.resetHunt}
+          onClose={() => setShowTiming(false)}
+        />
       )}
       {pendingLeave && (
         <Dialog

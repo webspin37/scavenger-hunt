@@ -14,8 +14,9 @@ h1,h2,.name{font-family:Rockwell,"Roboto Slab",Georgia,serif}
 .header-brand h1,.header-brand p{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .header-actions{display:flex;flex:none;align-items:flex-start;gap:4px;position:relative;z-index:1;margin-left:auto}
 .header-clock{position:absolute;left:50%;top:calc(50% + env(safe-area-inset-top,0px) / 2);transform:translate(-50%,-50%);margin:0;padding:0 8px;font:800 28px/1 Rockwell,"Roboto Slab",Georgia,serif;font-variant-numeric:tabular-nums;color:inherit;pointer-events:none;z-index:1;white-space:nowrap;text-shadow:0 1px 2px rgb(0 0 0 / 55%),0 0 1px rgb(0 0 0 / 45%)}
-button.header-x{flex:none;width:40px;height:40px;margin:0;padding:0;border-radius:8px;background:transparent;color:inherit;font:700 30px/1 system-ui,sans-serif;cursor:pointer}
+button.header-x{flex:none;display:inline-grid;place-items:center;width:40px;height:40px;margin:0;padding:0;border-radius:8px;background:transparent;color:inherit;font:700 30px/1 system-ui,sans-serif;cursor:pointer}
 button.header-x:hover{background:color-mix(in srgb, currentColor 16%, transparent)}
+button.header-x:disabled{opacity:.55;cursor:not-allowed}
 .join-clock{justify-content:center;align-items:center;min-height:56px}
 .join-clock .header-clock{position:static;left:auto;top:auto;transform:none}
 main{max-width:640px;margin:0 auto;padding:4px 14px 90px}
@@ -94,16 +95,19 @@ button.del:disabled{opacity:0;pointer-events:none}
 .confirm-card.confirm-scroll{max-height:80vh;overflow:auto}
 .confirm-actions{display:flex;justify-content:flex-end;gap:8px}
 button.danger{background:var(--rust)}
-.clock-note{max-width:640px;margin:0 auto;padding:12px 14px 0;color:var(--ink)}
-.clock-note .schedule{margin:8px 0 0;text-align:left}
-.clock-note .schedule div{display:flex;justify-content:space-between;gap:12px;padding:2px 0;font-weight:700}
-.clock-panel{max-width:640px;margin:0 auto;padding:12px 14px 0;text-align:left;color:var(--ink)}
-.clock-panel .mins{display:grid;gap:8px}
-.clock-panel input{margin:6px 0 0}
-.clock-actions{display:flex;justify-content:flex-end;gap:8px;margin:12px 0}
-@media (min-width:560px){
-  .clock-panel .mins{grid-template-columns:1fr 1fr 1fr}
-}
+.clock-note{max-width:640px;margin:0 auto;padding:10px 14px 0;color:var(--ink)}
+.timing-summary-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.timing-summary{margin:0;color:var(--mute);font-size:13px;font-weight:700;line-height:1.35}
+button.timing-edit{display:inline-grid;place-items:center;flex:none;width:34px;height:34px;margin:0;padding:0;border:2px solid var(--pine);border-radius:8px;background:var(--card);color:var(--pine);cursor:pointer}
+button.timing-edit:hover{background:color-mix(in srgb, var(--pine) 12%, var(--card))}
+button.timing-edit .btn-icon{width:18px;height:18px}
+.clock-note .note{margin:6px 0 0}
+.mins{display:flex;flex-wrap:wrap;align-items:flex-end;gap:8px 10px}
+.mins label{display:flex;flex-direction:column;gap:4px;margin:0;font-size:13px}
+.mins-input{width:5ch;margin:0;padding:8px 6px;text-align:center;font-variant-numeric:tabular-nums}
+.timing-modal-mins{margin:12px 0 4px}
+.header-actions .header-x .btn-icon{width:22px;height:22px}
+.header-actions .header-x.is-loading .btn-icon,.header-actions .header-x:disabled .btn-icon{animation:spin .8s linear infinite}
 @media (max-width:420px){
   .header-clock{font-size:22px}
   .header-brand{max-width:calc(50% - 3.5rem)}
