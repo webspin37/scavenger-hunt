@@ -9,25 +9,39 @@ import {
   allowsVideo,
   countsForScore,
   emptyScoreBuckets,
+  irlAwaitingCount,
   mediaKind,
+  rowsForViewer,
+  scoreTeam,
+  type ScoreInputItem,
+  type ScoreInputReceipt,
+  type ScoreInputSub,
 } from './types'
 import {
+  ALREADY_RECEIVED,
   CONFLICT_ACCEPTED,
   CONFLICT_CHANGED,
   CONFLICT_DELETED,
   CONFLICT_REJECTED,
   CONFLICT_REPLACED,
   CONNECTION_UNSURE,
+  IRL_USE_RECEIVE,
   JUDGES_ONLY,
   MAX_PHOTO_BYTES,
   MAX_VIDEO_BYTES,
+  NOTHING_RECEIVED,
   PERMISSION_ERR,
   PHOTO_ACCEPTED,
+  RECEIVE_ERR,
+  SOME_ALREADY_RECEIVED,
   checkOffTeamItem,
   claimAction,
   createLoadGate,
   deleteTeamPhoto,
   photoSizeError,
+  receiptsUnavailable,
+  receiveIrlItems,
+  reviewAllowed,
   reviewSubmission,
   saveTeamPhoto,
   saveTeamVideo,
@@ -634,6 +648,207 @@ describe('score buckets', () => {
     expect(countsForScore({ submission_status: STATUS.rejected })).toBe(false)
     expect(countsForScore({ submission_status: STATUS.submitted })).toBe(true)
     expect(countsForScore({ submission_status: STATUS.accepted })).toBe(true)
+  })
+})
+
+describe('IRL found and received scores', () => {
+  const items: ScoreInputItem[] = [
+    { item_id: 'irl-1', item_type: ITEM_TYPE.irl, item_points: 4 },
+    { item_id: 'irl-2', item_type: ITEM_TYPE.irl, item_points: 7 },
+    { item_id: 'photo-1', item_type: ITEM_TYPE.photo, item_points: 5 },
+    { item_id: 'video-1', item_type: ITEM_TYPE.video, item_points: 2 },
+    { item_id: 'any-1', item_type: ITEM_TYPE.any, item_points: 3 },
+  ]
+  const found: ScoreInputSub = {
+    fk_item_id: 'irl-1',
+    fk_team_id: 'team-1',
+    submission_status: STATUS.submitted,
+  }
+  const photo: ScoreInputSub = {
+    fk_item_id: 'photo-1',
+    fk_team_id: 'team-1',
+    submission_status: STATUS.submitted,
+  }
+  const video: ScoreInputSub = {
+    fk_item_id: 'video-1',
+    fk_team_id: 'team-1',
+    submission_status: STATUS.accepted,
+  }
+  const rejected: ScoreInputSub = {
+    fk_item_id: 'video-1',
+    fk_team_id: 'team-2',
+    submission_status: STATUS.rejected,
+  }
+  const anyItem: ScoreInputSub = {
+    fk_item_id: 'any-1',
+    fk_team_id: 'team-1',
+    submission_status: STATUS.submitted,
+  }
+
+  it('does not award points when a player marks an IRL item found', () => {
+    const scored = scoreTeam(items, [found, photo], [], 'team-1')
+    expect(scored.official.IRL).toBe(0)
+    expect(scored.official.Photo).toBe(5)
+    expect(scored.official.total).toBe(5)
+    expect(scored.pendingIrlPoints).toBe(4)
+    expect(scored.pendingIrlCount).toBe(1)
+    expect(irlAwaitingCount(items, [found], [], 'team-1')).toBe(1)
+  })
+
+  it('awards IRL points only from a judge receipt, once', () => {
+    const receipt: ScoreInputReceipt = {
+      fk_item_id: 'irl-2',
+      fk_team_id: 'team-1',
+      received_at: '2026-12-18T00:00:00.000Z',
+    }
+    const duplicate: ScoreInputReceipt = { ...receipt }
+    const scored = scoreTeam(items, [found], [receipt, duplicate], 'team-1')
+    expect(scored.official.IRL).toBe(7)
+    expect(scored.pendingIrlPoints).toBe(4)
+    expect(scored.official.total).toBe(7)
+  })
+
+  it('keeps a receipt when the found row is gone and does not double count', () => {
+    const scored = scoreTeam(items, [], [{
+      fk_item_id: 'irl-2',
+      fk_team_id: 'team-1',
+      received_at: '2026-12-18T00:00:00.000Z',
+    }], 'team-1')
+    expect(scored.official.IRL).toBe(7)
+    expect(scored.pendingIrlPoints).toBe(0)
+    expect(scored.official.n).toBe(1)
+  })
+
+  it('leaves photo, video, and Any scoring on submission status', () => {
+    const scored = scoreTeam(items, [photo, video, rejected, anyItem, found], [{
+      fk_item_id: 'photo-1',
+      fk_team_id: 'team-1',
+      received_at: '2026-12-18T00:00:00.000Z',
+    }], 'team-1')
+    expect(scored.official.Photo).toBe(5)
+    expect(scored.official.Video).toBe(2)
+    expect(scored.official.Any).toBe(3)
+    expect(scored.official.IRL).toBe(0)
+    expect(scored.official.total).toBe(10)
+    const other = scoreTeam(items, [rejected], [], 'team-2')
+    expect(other.official.total).toBe(0)
+    expect(other.official.Video).toBe(0)
+  })
+
+  it('keeps the previous IRL checkoff score until the receipt table exists', () => {
+    const scored = scoreTeam(items, [found], [], 'team-1', false)
+    expect(scored.official.IRL).toBe(4)
+    expect(scored.pendingIrlPoints).toBe(0)
+  })
+})
+
+describe('who can see submissions', () => {
+  const rows = [
+    { fk_team_id: 'team-1', submission_id: 'a' },
+    { fk_team_id: 'team-2', submission_id: 'b' },
+  ]
+
+  it('hides other teams from a player', () => {
+    expect(rowsForViewer(rows, { judge: false, teamId: 'team-1' })).toEqual([rows[0]])
+    expect(rowsForViewer(rows, { judge: false, teamId: null })).toEqual([])
+  })
+
+  it('shows every team to a judge', () => {
+    expect(rowsForViewer(rows, { judge: true, teamId: null })).toEqual(rows)
+  })
+})
+
+describe('receive IRL items', () => {
+  function attempt(
+    rowsFor: (ids: string[]) => { item_id: string; inserted: boolean }[],
+    over: { judgeId?: string | null; itemIds?: string[] } = {},
+  ) {
+    const calls: string[] = []
+    const input = {
+      judgeId: 'judgeId' in over ? over.judgeId ?? null : 'judge-1',
+      teamId: 'team-1',
+      itemIds: over.itemIds ?? ['irl-1'],
+      receive: async (ids: string[]): Promise<{ error: unknown; rows: { item_id: string; inserted: boolean }[] | null }> => {
+        calls.push(`receive:${ids.join(',')}`)
+        return { error: null, rows: rowsFor(ids) }
+      },
+      refresh: async () => { calls.push('refresh') },
+    }
+    return { input, calls }
+  }
+
+  it('does not let a player receive an item', async () => {
+    const { input, calls } = attempt(() => [])
+    input.judgeId = null
+    expect(await receiveIrlItems(input)).toBe(JUDGES_ONLY)
+    expect(calls).toEqual([])
+  })
+
+  it('awards the first judge and tells the second the item was already received', async () => {
+    const recorded = new Set<string>()
+    const receive = async (ids: string[]) => ({
+      error: null,
+      rows: ids.map((id) => {
+        if (recorded.has(id)) return { item_id: id, inserted: false }
+        recorded.add(id)
+        return { item_id: id, inserted: true }
+      }),
+    })
+    const first = attempt(() => [])
+    first.input.receive = receive
+    expect(await receiveIrlItems(first.input)).toBeNull()
+    const second = attempt(() => [])
+    second.input.judgeId = 'judge-2'
+    second.input.receive = receive
+    expect(await receiveIrlItems(second.input)).toBe(ALREADY_RECEIVED)
+    expect(recorded.size).toBe(1)
+  })
+
+  it('receives several items and reports the ones another judge already took', async () => {
+    const { input, calls } = attempt((ids) => ids.map((id) => ({
+      item_id: id,
+      inserted: id !== 'irl-2',
+    })), { itemIds: ['irl-1', 'irl-2', 'irl-1'] })
+    expect(await receiveIrlItems(input)).toBe(SOME_ALREADY_RECEIVED)
+    expect(calls[0]).toBe('receive:irl-1,irl-2')
+    expect(calls).toContain('refresh')
+  })
+
+  it('reports when none of the items could be received', async () => {
+    const { input } = attempt(() => [], { itemIds: ['photo-1'] })
+    expect(await receiveIrlItems(input)).toBe(NOTHING_RECEIVED)
+  })
+
+  it('receives every selected item in one call', async () => {
+    const { input, calls } = attempt(
+      (ids) => ids.map((id) => ({ item_id: id, inserted: true })),
+      { itemIds: ['irl-1', 'irl-2'] },
+    )
+    expect(await receiveIrlItems(input)).toBeNull()
+    expect(calls).toEqual(['receive:irl-1,irl-2', 'refresh'])
+  })
+
+  it('does not award points when the database refuses the caller', async () => {
+    const { input, calls } = attempt(() => [])
+    input.receive = async () => ({ error: { code: '42501', message: 'permission denied' }, rows: null })
+    expect(await receiveIrlItems(input)).toBe(PERMISSION_ERR)
+    expect(calls).toEqual([])
+  })
+
+  it('reports a definite database failure without treating it as a receipt', async () => {
+    const { input, calls } = attempt(() => [])
+    input.receive = async () => ({ error: { code: '23514', message: 'Only IRL items can be received' }, rows: null })
+    expect(await receiveIrlItems(input)).toBe(RECEIVE_ERR)
+    expect(calls).toEqual([])
+  })
+
+  it('keeps photo review off the IRL receipt path', () => {
+    expect(reviewAllowed(ITEM_TYPE.irl)).toBe(IRL_USE_RECEIVE)
+    expect(reviewAllowed(ITEM_TYPE.photo)).toBeNull()
+    expect(reviewAllowed(ITEM_TYPE.video)).toBeNull()
+    expect(reviewAllowed(ITEM_TYPE.any)).toBeNull()
+    expect(receiptsUnavailable({ code: 'PGRST205', message: 'irl_receipts' })).toBe(true)
+    expect(receiptsUnavailable({ code: '42501', message: 'permission denied' })).toBe(false)
   })
 })
 

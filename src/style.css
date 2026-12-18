@@ -108,6 +108,18 @@ button.timing-edit .btn-icon{width:18px;height:18px}
 .timing-modal-mins{margin:12px 0 4px}
 .header-actions .header-x .btn-icon{width:22px;height:22px}
 .header-actions .header-x.is-loading .btn-icon,.header-actions .header-x:disabled .btn-icon{animation:spin .8s linear infinite}
+.receive-head{display:flex;justify-content:space-between;gap:12px;align-items:baseline;padding:8px 0 0}
+.receive-head .note{margin:0}
+.chips{display:flex;flex-wrap:wrap;gap:8px;padding:10px 0 4px}
+button.chip{background:transparent;color:var(--pine);border:2px solid var(--pine);padding:8px 10px}
+button.chip.on,button.alt.on{background:var(--pine);color:var(--chalk)}
+.chip-count{display:inline-grid;place-items:center;min-width:1.4em;margin-left:6px;padding:0 6px;border-radius:99px;background:var(--hi);color:var(--ink);font-size:13px}
+button.chip.on .chip-count{background:var(--chalk)}
+.receive-tools{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:8px 0}
+.item.received{background:color-mix(in srgb, var(--pine) 8%, transparent)}
+.item.received .badge{background:var(--pine);color:var(--hi)}
+.pick{display:flex;flex:none;align-items:center}
+.pick input{width:22px;height:22px;margin:0}
 @media (max-width:420px){
   .header-clock{font-size:22px}
   .header-brand{max-width:calc(50% - 3.5rem)}

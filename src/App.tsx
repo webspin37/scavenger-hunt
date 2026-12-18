@@ -21,24 +21,26 @@ import {
 } from "./use-hunt";
 import { mediaUrl } from "./supabase";
 import {
+  ITEM_TYPE,
   ITEM_TYPE_ORDER,
   STATUS,
-  addScorePoints,
   allowsCheckoff,
   allowsPhoto,
   allowsVideo,
-  countsForScore,
-  emptyScoreBuckets,
+  countsOfficial,
+  irlAwaitingCount,
   mediaKind,
+  rowsForViewer,
+  scoreTeam,
 } from "./types";
-import type { Item, PlayerWithTeam, SubmissionStatus, SubmissionWithRefs } from "./types";
+import type { IrlReceipt, Item, PlayerWithTeam, ScoreBuckets, SubmissionStatus, SubmissionWithRefs, TeamRef } from "./types";
 import "./style.css";
 
-type Tab = "hunt" | "gallery" | "scores";
+type Tab = "hunt" | "gallery" | "receive" | "scores";
 
 const VIDEO_ACCEPT = VIDEO_MIME_TYPES.join(",");
 
-function scoreBreakdown(buckets: ReturnType<typeof emptyScoreBuckets>): string {
+function scoreBreakdown(buckets: ScoreBuckets): string {
   return ITEM_TYPE_ORDER.map((k) => `${k} ${buckets[k]}`).join(" · ");
 }
 
@@ -270,6 +272,8 @@ function itemClosedStatus(s: SubmissionWithRefs | undefined): {
 function HuntTab({
   items,
   subs,
+  receipts,
+  receiptsActive,
   me,
   busy,
   photosOpen,
@@ -280,6 +284,8 @@ function HuntTab({
 }: {
   items: Item[];
   subs: SubmissionWithRefs[];
+  receipts: IrlReceipt[];
+  receiptsActive: boolean;
   me: PlayerWithTeam;
   busy: Record<string, BusyKind>;
   photosOpen: boolean;
@@ -288,25 +294,34 @@ function HuntTab({
   onToggleCheckOff: (i: Item, s: SubmissionWithRefs | undefined) => void;
   onDelete: (s: SubmissionWithRefs) => void;
 }) {
+  const teamId = me.fk_team_id ?? "";
   const mine = new Map(
     subs
-      .filter((s) => s.fk_team_id === me.fk_team_id)
+      .filter((s) => s.fk_team_id === teamId)
       .map((s) => [s.fk_item_id, s]),
   );
-  const buckets = emptyScoreBuckets();
-  for (const i of items) {
-    const s = mine.get(i.item_id);
-    if (s && countsForScore(s)) addScorePoints(buckets, i);
-  }
+  const scored = scoreTeam(items, subs, receipts, teamId, receiptsActive);
+  const buckets = scored.official;
   return (
     <>
       <p className="note">
-        {buckets.n} of {items.length} found · {buckets.total} points
+        {receiptsActive
+          ? `${buckets.n} of ${items.length} scoring · ${buckets.total} points`
+          : `${buckets.n} of ${items.length} found · ${buckets.total} points`}
       </p>
       <p className="note score-cats">{scoreBreakdown(buckets)}</p>
+      {receiptsActive && scored.pendingIrlPoints > 0 && (
+        <p className="note">
+          IRL found, not yet received: {scored.pendingIrlPoints} points
+        </p>
+      )}
       {items.map((i) => {
         const s = mine.get(i.item_id);
-        const ok = !!s && countsForScore(s);
+        const received = receipts.some(
+          (r) => r.fk_team_id === teamId && r.fk_item_id === i.item_id && r.received_at,
+        );
+        const useReceipt = receiptsActive && i.item_type === ITEM_TYPE.irl;
+        const ok = countsOfficial(i, s, received, receiptsActive);
         const accepted = s?.submission_status === STATUS.accepted;
         const canReplace = !!s && !accepted;
         const kind = mediaKind(s?.photo_path);
@@ -327,7 +342,13 @@ function HuntTab({
             : kind === "video"
               ? "A judge rejected this video. Try again."
               : "A judge rejected this photo. Try again.";
-        const closedStatus = itemClosedStatus(s);
+        const closedStatus = useReceipt
+          ? received
+            ? { label: "Received", tone: "ok" as const }
+            : s
+              ? { label: "Found", tone: "pending" as const }
+              : { label: "Not found", tone: "idle" as const }
+          : itemClosedStatus(s);
         const photoLabel =
           itemBusy === "upload"
             ? `Uploading photo for ${i.item_name}`
@@ -342,13 +363,16 @@ function HuntTab({
               : `Add video for ${i.item_name}`;
         const checkedOff = kind === "checkoff" && !!s;
         const checkBusy = itemBusy === "checkoff" || (checkedOff && itemBusy === "delete");
+        const foundLabel = useReceipt ? "found" : "checkoff";
         const checkLabel = checkBusy
           ? checkedOff
-            ? `Clearing checkoff for ${i.item_name}`
-            : `Saving checkoff for ${i.item_name}`
+            ? `Clearing ${foundLabel} for ${i.item_name}`
+            : `Saving ${foundLabel} for ${i.item_name}`
           : checkedOff
-            ? `Clear checkoff for ${i.item_name}`
-            : `Mark ${i.item_name} complete`;
+            ? `Clear ${foundLabel} for ${i.item_name}`
+            : useReceipt
+              ? `Mark ${i.item_name} found`
+              : `Mark ${i.item_name} complete`;
         return (
           <div key={i.item_id} className={"item" + (ok ? " done" : "")}>
             <div className="badge">{ok ? "✓" : i.item_points}</div>
@@ -358,7 +382,9 @@ function HuntTab({
                 {i.item_points} points · {i.item_type}
                 {uploadedBy ? ` · by ${uploadedBy}` : ""}
                 {!closed && accepted ? " · Accepted" : ""}
-                {!closed && ok && kind === "checkoff" ? " · Checked off" : ""}
+                {!closed && useReceipt && received ? " · Received" : ""}
+                {!closed && useReceipt && !!s && !received ? " · Found" : ""}
+                {!closed && ok && kind === "checkoff" && !useReceipt ? " · Checked off" : ""}
               </div>
               {!closed && s?.submission_status === STATUS.rejected && (
                 <div className="bad">{rejectLabel}</div>
@@ -502,6 +528,7 @@ function GalleryTab({
     <>
       {subs.map((s) => {
         const item = s.fk_item_id ? itemsById.get(s.fk_item_id) : undefined;
+        const irl = item?.item_type === ITEM_TYPE.irl;
         const rejected = s.submission_status === STATUS.rejected;
         const reviewBusy = Object.keys(reviewing).length > 0;
         const kind = mediaKind(s.photo_path);
@@ -544,7 +571,7 @@ function GalleryTab({
               </div>
             )}
             {kind === "checkoff" && (
-              <div className="shot-checkoff">Checked off</div>
+              <div className="shot-checkoff">{irl ? "Found" : "Checked off"}</div>
             )}
             <div className="m">
               <div>
@@ -561,6 +588,9 @@ function GalleryTab({
                 {s.submission_status === STATUS.accepted && (
                   <div className="note">Accepted</div>
                 )}
+                {judge && irl && (
+                  <div className="note">Found by the team. Receive it on the Receive tab.</div>
+                )}
               </div>
               <div className="gallery-actions">
                 {canDelete && kind === "checkoff" && (
@@ -573,7 +603,7 @@ function GalleryTab({
                     Undo
                   </button>
                 )}
-                {judge && (
+                {judge && !irl && (
                   <div>
                     {s.submission_status !== STATUS.accepted && (
                       <button
@@ -653,30 +683,36 @@ function Dialog({
 }
 
 function ScoresTab({
-  itemsById,
+  items,
   subs,
+  receipts,
+  receiptsActive,
+  teams,
 }: {
-  itemsById: Map<string, Item>;
+  items: Item[];
   subs: SubmissionWithRefs[];
+  receipts: IrlReceipt[];
+  receiptsActive: boolean;
+  teams: TeamRef[];
 }) {
   const rows = useMemo(() => {
-    const t = new Map<string, { name: string; buckets: ReturnType<typeof emptyScoreBuckets> }>();
+    const names = new Map<string, string>();
+    for (const team of teams) names.set(team.team_id, team.team_name);
     for (const s of subs) {
-      if (!s.fk_item_id) continue;
-      const item = itemsById.get(s.fk_item_id);
-      if (!item) continue;
-      const teamId = s.fk_team_id ?? "";
-      const r = t.get(teamId) ?? {
-        name: s.teams?.team_name ?? "Team",
-        buckets: emptyScoreBuckets(),
-      };
-      if (countsForScore(s)) addScorePoints(r.buckets, item);
-      t.set(teamId, r);
+      if (s.fk_team_id && s.teams?.team_name) names.set(s.fk_team_id, s.teams.team_name);
     }
-    return [...t.entries()]
-      .map(([id, r]) => ({ id, name: r.name, ...r.buckets }))
-      .sort((a, b) => b.total - a.total);
-  }, [itemsById, subs]);
+    const ids = new Set<string>();
+    for (const s of subs) if (s.fk_team_id) ids.add(s.fk_team_id);
+    if (receiptsActive) {
+      for (const r of receipts) if (r.fk_team_id) ids.add(r.fk_team_id);
+    }
+    return [...ids]
+      .map((id) => {
+        const scored = scoreTeam(items, subs, receipts, id, receiptsActive);
+        return { id, name: names.get(id) ?? "Team", ...scored };
+      })
+      .sort((a, b) => b.official.total - a.official.total || a.name.localeCompare(b.name));
+  }, [items, subs, receipts, receiptsActive, teams]);
   if (!rows.length) return <p className="msg">No scores yet.</p>;
   return (
     <>
@@ -685,10 +721,13 @@ function ScoresTab({
           <div className="rank">{k + 1}</div>
           <div className="t">
             <div className="name">{r.name}</div>
-            <div className="note">{r.n} items</div>
-            <div className="note score-cats">{scoreBreakdown(r)}</div>
+            <div className="note">{r.official.n} items</div>
+            <div className="note score-cats">{scoreBreakdown(r.official)}</div>
+            {receiptsActive && r.pendingIrlPoints > 0 && (
+              <div className="note">IRL pending {r.pendingIrlPoints}</div>
+            )}
           </div>
-          <div className="pts">{r.total}</div>
+          <div className="pts">{r.official.total}</div>
         </div>
       ))}
     </>
@@ -935,6 +974,172 @@ function TimingSettingsDialog({
   );
 }
 
+export function IrlReceivingTab({
+  items,
+  teams,
+  subs,
+  receipts,
+  receiptsActive,
+  receiving,
+  onReceive,
+}: {
+  items: Item[];
+  teams: TeamRef[];
+  subs: SubmissionWithRefs[];
+  receipts: IrlReceipt[];
+  receiptsActive: boolean;
+  receiving: boolean;
+  onReceive: (teamId: string, itemIds: string[]) => void;
+}) {
+  const [teamId, setTeamId] = useState<string | null>(null);
+  const [awaitingOnly, setAwaitingOnly] = useState(false);
+  const [picked, setPicked] = useState<Record<string, true>>({});
+  const activeTeamId =
+    teamId && teams.some((team) => team.team_id === teamId) ? teamId : (teams[0]?.team_id ?? null);
+  const irlItems = items.filter((item) => item.item_type === ITEM_TYPE.irl);
+  const foundIds = new Set(
+    subs
+      .filter((s) => s.fk_team_id === activeTeamId && s.fk_item_id)
+      .map((s) => s.fk_item_id as string),
+  );
+  const receivedIds = new Set(
+    receipts
+      .filter((r) => r.fk_team_id === activeTeamId && r.fk_item_id && r.received_at)
+      .map((r) => r.fk_item_id as string),
+  );
+  const visible = irlItems.filter((item) => {
+    if (!awaitingOnly) return true;
+    return foundIds.has(item.item_id) && !receivedIds.has(item.item_id);
+  });
+  const scored = activeTeamId ? scoreTeam(items, subs, receipts, activeTeamId, true) : null;
+  const selectable = visible.filter((item) => !receivedIds.has(item.item_id));
+  const selectedIds = selectable.filter((item) => picked[item.item_id]).map((item) => item.item_id);
+  const chooseTeam = (id: string) => {
+    setTeamId(id);
+    setPicked({});
+  };
+
+  if (!receiptsActive) {
+    return (
+      <p className="msg">
+        IRL receiving is not available until the database update is applied.
+      </p>
+    );
+  }
+  if (!teams.length) return <p className="msg">No teams yet.</p>;
+
+  return (
+    <>
+      <div className="receive-head">
+        <p className="note">Official IRL points: {scored?.official.IRL ?? 0}</p>
+        <p className="note">Pending: {scored?.pendingIrlPoints ?? 0}</p>
+      </div>
+      <div className="chips" role="group" aria-label="Teams">
+        {teams.map((team) => {
+          const waiting = irlAwaitingCount(items, subs, receipts, team.team_id);
+          const on = team.team_id === activeTeamId;
+          return (
+            <button
+              key={team.team_id}
+              type="button"
+              className={"chip" + (on ? " on" : "")}
+              aria-pressed={on}
+              onClick={() => chooseTeam(team.team_id)}
+            >
+              {team.team_name}
+              <span className="chip-count">{waiting}</span>
+            </button>
+          );
+        })}
+      </div>
+      <div className="receive-tools">
+        <button
+          type="button"
+          className={"alt sm" + (awaitingOnly ? " on" : "")}
+          aria-pressed={awaitingOnly}
+          onClick={() => setAwaitingOnly((value) => !value)}
+        >
+          Awaiting receipt
+        </button>
+        <button
+          type="button"
+          className="alt sm"
+          disabled={receiving || !visible.some((item) => foundIds.has(item.item_id) && !receivedIds.has(item.item_id))}
+          onClick={() => {
+            const next: Record<string, true> = {};
+            for (const item of visible) {
+              if (foundIds.has(item.item_id) && !receivedIds.has(item.item_id)) next[item.item_id] = true;
+            }
+            setPicked(next);
+          }}
+        >
+          Select awaiting
+        </button>
+        <button
+          type="button"
+          disabled={selectedIds.length === 0 || receiving || !activeTeamId}
+          onClick={() => {
+            if (activeTeamId) onReceive(activeTeamId, selectedIds);
+          }}
+        >
+          {receiving ? "Receiving…" : "Receive selected"}
+        </button>
+      </div>
+      {!visible.length && (
+        <p className="msg">{awaitingOnly ? "Nothing awaiting receipt." : "No IRL items."}</p>
+      )}
+      {visible.map((item) => {
+        const found = foundIds.has(item.item_id);
+        const got = receivedIds.has(item.item_id);
+        return (
+          <div key={item.item_id} className={"item" + (got ? " received" : "")}>
+            {!got && (
+              <label className="pick">
+                <input
+                  type="checkbox"
+                  checked={!!picked[item.item_id]}
+                  disabled={receiving}
+                  aria-label={`Select ${item.item_name}`}
+                  onChange={() => {
+                    setPicked((current) => {
+                      const next = { ...current };
+                      if (next[item.item_id]) delete next[item.item_id];
+                      else next[item.item_id] = true;
+                      return next;
+                    });
+                  }}
+                />
+              </label>
+            )}
+            <div className="badge">{got ? "✓" : item.item_points}</div>
+            <div className="t">
+              <div className="name">{item.item_name}</div>
+              <div className="note">
+                {item.item_points} points · {found ? "Found" : "Not found"}
+                {got ? " · Received" : ""}
+              </div>
+            </div>
+            {got ? (
+              <span className="item-status is-ok">Received</span>
+            ) : (
+              <button
+                type="button"
+                className="alt sm"
+                disabled={receiving || !activeTeamId}
+                onClick={() => {
+                  if (activeTeamId) onReceive(activeTeamId, [item.item_id]);
+                }}
+              >
+                Receive
+              </button>
+            )}
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
 function App(): ReactNode {
   const h = useHunt();
   const [tab, setTab] = useState<Tab>("hunt");
@@ -951,7 +1156,17 @@ function App(): ReactNode {
   useDismissToast(toast, setToast);
 
   const me = h.me?.fk_team_id ? h.me : null;
-  const activeTab: Tab = !me && tab === "hunt" ? "gallery" : tab;
+  const activeTab: Tab =
+    !me && tab === "hunt" ? "gallery" : !h.judge && tab === "receive" ? "gallery" : tab;
+  const viewer = { judge: h.judge, teamId: me?.fk_team_id ?? null };
+  const visibleSubs = useMemo(
+    () => rowsForViewer(h.subs, viewer),
+    [h.subs, h.judge, me?.fk_team_id],
+  );
+  const visibleReceipts = useMemo(
+    () => rowsForViewer(h.receipts, viewer),
+    [h.receipts, h.judge, me?.fk_team_id],
+  );
   const itemsById = useMemo(
     () => new Map(h.items.map((i) => [i.item_id, i])),
     [h.items],
@@ -988,10 +1203,11 @@ function App(): ReactNode {
   };
 
   const onToggleCheckOff = (item: Item, s: SubmissionWithRefs | undefined) => {
+    const irl = item.item_type === ITEM_TYPE.irl && h.receiptsActive;
     if (s && mediaKind(s.photo_path) === "checkoff") {
       void h.removePhoto(s).then(
         (e) => {
-          if (!e) setToast(`Cleared checkoff for “${item.item_name}”`);
+          if (!e) setToast(irl ? `Cleared found for “${item.item_name}”` : `Cleared checkoff for “${item.item_name}”`);
           else if (e === CONNECTION_UNSURE || e === SUBMISSIONS_CLOSED) setToast(e);
           else setToast(e);
         },
@@ -1001,7 +1217,7 @@ function App(): ReactNode {
     }
     void h.checkOff(item).then(
       (e) => {
-        if (!e) setToast(`Marked complete: “${item.item_name}”`);
+        if (!e) setToast(irl ? `Found “${item.item_name}”` : `Marked complete: “${item.item_name}”`);
         else if (e === CONNECTION_UNSURE || e === SUBMISSIONS_CLOSED) setToast(e);
         else setToast(e);
       },
@@ -1077,6 +1293,13 @@ function App(): ReactNode {
   const onReview = async (s: SubmissionWithRefs, status: SubmissionStatus) => {
     const e = await h.review(s, status);
     if (e) setToast(e);
+  };
+
+  const onReceive = async (teamId: string, itemIds: string[]) => {
+    const e = await h.receiveItems(teamId, itemIds);
+    if (e === undefined) return;
+    if (e) setToast(e);
+    else setToast(itemIds.length === 1 ? "Received" : `Received ${itemIds.length} items`);
   };
 
   const judgeClockControls = h.judge && h.huntClock.ready ? (
@@ -1159,6 +1382,7 @@ function App(): ReactNode {
   const tabs: [Tab, string][] = [
     ...(me ? [["hunt", "Hunt"] as [Tab, string]] : []),
     ["gallery", "Gallery"],
+    ...(h.judge ? [["receive", "Receive"] as [Tab, string]] : []),
     ["scores", "Scores"],
   ];
 
@@ -1219,7 +1443,9 @@ function App(): ReactNode {
         {activeTab === "hunt" && me && (
           <HuntTab
             items={h.items}
-            subs={h.subs}
+            subs={visibleSubs}
+            receipts={visibleReceipts}
+            receiptsActive={h.receiptsActive}
             me={me}
             busy={h.busy}
             photosOpen={h.huntClock.open}
@@ -1232,7 +1458,7 @@ function App(): ReactNode {
         {activeTab === "gallery" && (
           <GalleryTab
             itemsById={itemsById}
-            subs={h.subs}
+            subs={visibleSubs}
             me={me}
             judge={h.judge}
             busy={h.busy}
@@ -1242,8 +1468,25 @@ function App(): ReactNode {
             onDelete={onDelete}
           />
         )}
+        {activeTab === "receive" && h.judge && (
+          <IrlReceivingTab
+            items={h.items}
+            teams={h.teams}
+            subs={visibleSubs}
+            receipts={visibleReceipts}
+            receiptsActive={h.receiptsActive}
+            receiving={h.receiving}
+            onReceive={(teamId, itemIds) => void onReceive(teamId, itemIds)}
+          />
+        )}
         {activeTab === "scores" && (
-          <ScoresTab itemsById={itemsById} subs={h.subs} />
+          <ScoresTab
+            items={h.items}
+            subs={visibleSubs}
+            receipts={visibleReceipts}
+            receiptsActive={h.receiptsActive}
+            teams={h.teams}
+          />
         )}
       </main>
       {toast && <div id="toast">{toast}</div>}

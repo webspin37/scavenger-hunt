@@ -14,6 +14,53 @@ export type Database = {
   }
   public: {
     Tables: {
+      irl_receipts: {
+        Row: {
+          fk_item_id: string
+          fk_team_id: string
+          receipt_id: string
+          received_at: string
+          received_by: string
+        }
+        ComputedFields: never
+        Insert: {
+          fk_item_id: string
+          fk_team_id: string
+          receipt_id?: string
+          received_at?: string
+          received_by?: string
+        }
+        Update: {
+          fk_item_id?: string
+          fk_team_id?: string
+          receipt_id?: string
+          received_at?: string
+          received_by?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "irl_receipts_fk_item_id_fkey"
+            columns: ["fk_item_id"]
+            isOneToOne: false
+            referencedRelation: "items"
+            referencedColumns: ["item_id"]
+          },
+          {
+            foreignKeyName: "irl_receipts_fk_team_id_fkey"
+            columns: ["fk_team_id"]
+            isOneToOne: false
+            referencedRelation: "teams"
+            referencedColumns: ["team_id"]
+          },
+          {
+            foreignKeyName: "irl_receipts_received_by_fkey"
+            columns: ["received_by"]
+            isOneToOne: false
+            referencedRelation: "judges"
+            referencedColumns: ["judge_id"]
+          },
+        ]
+      }
       hunt: {
         Row: {
           active_minutes: number
@@ -253,6 +300,10 @@ export type Database = {
           p_team_id: string
         }
         Returns: string
+      }
+      receive_irl_items: {
+        Args: { p_item_ids: string[]; p_team_id: string }
+        Returns: { inserted: boolean; item_id: string }[]
       }
       replace_team_photo: {
         Args: {

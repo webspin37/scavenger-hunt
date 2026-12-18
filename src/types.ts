@@ -28,9 +28,99 @@ export const ITEM_TYPE_ORDER = [
   ITEM_TYPE.any,
 ] as const satisfies readonly ItemType[]
 
-/** Which submissions earn points. Change this one line if only accepted photos should count. */
+/** Photo, video, and Any submissions earn points when submitted or approved. */
 export const countsForScore = (s: Pick<Submission, 'submission_status'>) =>
   s.submission_status === STATUS.submitted || s.submission_status === STATUS.accepted
+
+export type ScoreInputItem = Pick<Item, 'item_id' | 'item_type' | 'item_points'>
+export type ScoreInputSub = Pick<Submission, 'fk_item_id' | 'fk_team_id' | 'submission_status'>
+export type ScoreInputReceipt = {
+  fk_item_id: string | null
+  fk_team_id: string | null
+  received_at: string | null
+}
+
+/**
+ * Official points for one item.
+ * IRL counts only after a judge receipt. Photo, video, and Any keep the status rule.
+ * Before the receipt table exists, pass receiptsActive false so an IRL checkoff still scores.
+ */
+export function countsOfficial(
+  item: Pick<Item, 'item_type'>,
+  submission: Pick<Submission, 'submission_status'> | undefined,
+  received: boolean,
+  receiptsActive = true,
+): boolean {
+  if (item.item_type === ITEM_TYPE.irl) {
+    if (!receiptsActive) return !!submission && countsForScore(submission)
+    return received
+  }
+  return !!submission && countsForScore(submission)
+}
+
+export type TeamScore = {
+  official: ScoreBuckets
+  pendingIrlPoints: number
+  pendingIrlCount: number
+}
+
+/** One team’s official and pending totals, derived from items, submissions, and receipts. */
+export function scoreTeam(
+  items: readonly ScoreInputItem[],
+  subs: readonly ScoreInputSub[],
+  receipts: readonly ScoreInputReceipt[],
+  teamId: string,
+  receiptsActive = true,
+): TeamScore {
+  const official = emptyScoreBuckets()
+  const found = new Set<string>()
+  for (const s of subs) {
+    if (s.fk_team_id === teamId && s.fk_item_id) found.add(s.fk_item_id)
+  }
+  const received = new Set<string>()
+  for (const r of receipts) {
+    if (r.fk_team_id === teamId && r.fk_item_id && r.received_at) received.add(r.fk_item_id)
+  }
+  let pendingIrlPoints = 0
+  let pendingIrlCount = 0
+  for (const item of items) {
+    const submission = found.has(item.item_id)
+      ? subs.find((s) => s.fk_team_id === teamId && s.fk_item_id === item.item_id)
+      : undefined
+    const got = received.has(item.item_id)
+    if (countsOfficial(item, submission, got, receiptsActive)) addScorePoints(official, item)
+    if (
+      receiptsActive
+      && item.item_type === ITEM_TYPE.irl
+      && found.has(item.item_id)
+      && !got
+    ) {
+      pendingIrlPoints += item.item_points
+      pendingIrlCount += 1
+    }
+  }
+  return { official, pendingIrlPoints, pendingIrlCount }
+}
+
+/** Player-reported Found rows that a judge has not received. */
+export function irlAwaitingCount(
+  items: readonly ScoreInputItem[],
+  subs: readonly ScoreInputSub[],
+  receipts: readonly ScoreInputReceipt[],
+  teamId: string,
+): number {
+  return scoreTeam(items, subs, receipts, teamId, true).pendingIrlCount
+}
+
+/** Judges see every team. Players see only their own team’s rows. */
+export function rowsForViewer<T extends { fk_team_id: string | null }>(
+  rows: readonly T[],
+  viewer: { judge: boolean; teamId: string | null },
+): T[] {
+  if (viewer.judge) return [...rows]
+  if (!viewer.teamId) return []
+  return rows.filter((row) => row.fk_team_id === viewer.teamId)
+}
 
 export type ScoreBuckets = Record<ItemType, number> & { total: number; n: number }
 
@@ -82,6 +172,7 @@ export type Team = Tables<'teams'>
 export type Player = Tables<'players'>
 export type Item = Tables<'items'>
 export type Submission = Tables<'submissions'>
+export type IrlReceipt = Tables<'irl_receipts'>
 
 // ---- Shapes returned by the app's queries (with related rows embedded) -------
 

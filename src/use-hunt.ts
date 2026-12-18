@@ -8,8 +8,8 @@ import {
 } from './hunt-clock'
 import type { HuntClockView, HuntDurations } from './hunt-clock'
 import { sb } from './supabase'
-import { STATUS, allowsCheckoff, allowsPhoto, allowsVideo, mediaKind } from './types'
-import type { Item, PlayerWithTeam, Screen, SubmissionStatus, SubmissionWithRefs, TeamRef } from './types'
+import { ITEM_TYPE, STATUS, allowsCheckoff, allowsPhoto, allowsVideo, mediaKind } from './types'
+import type { IrlReceipt, Item, ItemType, PlayerWithTeam, Screen, SubmissionStatus, SubmissionWithRefs, TeamRef } from './types'
 
 export const MAX_PHOTO_BYTES = 15 * 1024 * 1024
 export const MAX_VIDEO_BYTES = 50 * 1024 * 1024
@@ -28,6 +28,13 @@ const UNREADABLE_VIDEO = 'That file isn’t a video this phone can use'
 const OLD_FILE_ERR = 'Your new photo is saved, but the previous file could not be removed.'
 const STORED_FILE_ERR = 'The photo was removed from the hunt, but the file is still stored.'
 export const JUDGES_ONLY = 'Judges only'
+export const IRL_USE_RECEIVE = 'IRL items are received on the Receive tab.'
+export const RECEIVE_ERR = 'Couldn’t record that receipt. Try again.'
+export const ALREADY_RECEIVED = 'Another judge already received that item.'
+export const SOME_ALREADY_RECEIVED = 'Some items were already received. Points were awarded once.'
+export const NOTHING_RECEIVED = 'Nothing was received.'
+export const RECEIPTS_ERR = 'Couldn’t load IRL receipts. Check your connection and try again.'
+export const RECEIPTS_UNAVAILABLE = 'IRL receiving is not available until the database update is applied.'
 export const PERMISSION_ERR = 'You no longer have permission to perform this action.'
 export const CONFLICT_ACCEPTED = 'Another judge already accepted this photo.'
 export const CONFLICT_REJECTED = 'Another judge already rejected this photo.'
@@ -621,6 +628,64 @@ async function settleReview(input: ReviewInput): Promise<string | null> {
   }
 }
 
+/** Photo and video review stays on submission status. IRL points come from a receipt. */
+export function reviewAllowed(itemType: ItemType | undefined): string | null {
+  if (itemType === ITEM_TYPE.irl) return IRL_USE_RECEIVE
+  return null
+}
+
+/** True when the receipt table is not in the API schema yet. */
+export function receiptsUnavailable(error: unknown): boolean {
+  if (error == null || typeof error !== 'object') return false
+  const code = 'code' in error ? String((error as { code: unknown }).code ?? '') : ''
+  const message = 'message' in error ? String((error as { message: unknown }).message ?? '') : ''
+  if (code === 'PGRST205' || code === '42P01' || code === 'PGRST204') return true
+  return /irl_receipts/i.test(message) && /schema cache|does not exist|could not find/i.test(message)
+}
+
+export type ReceiptWrite = { item_id: string; inserted: boolean }
+
+/**
+ * Records judge receipts. The database inserts each item once; a second judge
+ * gets inserted false and does not add a second set of points.
+ */
+export async function receiveIrlItems(input: {
+  judgeId: string | null
+  teamId: string
+  itemIds: string[]
+  receive: (itemIds: string[]) => Promise<{ error: unknown; rows: ReceiptWrite[] | null }>
+  refresh: () => Promise<void>
+}): Promise<string | null> {
+  if (!input.judgeId) return JUDGES_ONLY
+  const ids = [...new Set(input.itemIds)]
+  if (ids.length === 0) return 'Select an item to receive.'
+  let result: { error: unknown; rows: ReceiptWrite[] | null }
+  try {
+    result = await input.receive(ids)
+  } catch (e) {
+    logFailure('IRL receive failed', e)
+    await refreshQuietly(input.refresh)
+    return CONNECTION_UNSURE
+  }
+  if (result.error) {
+    logFailure('IRL receive failed', result.error)
+    if (isUncertainFailure(result.error)) {
+      await refreshQuietly(input.refresh)
+      return CONNECTION_UNSURE
+    }
+    if (receiptsUnavailable(result.error)) return RECEIPTS_UNAVAILABLE
+    return isPermissionFailure(result.error) ? PERMISSION_ERR : RECEIVE_ERR
+  }
+  await refreshQuietly(input.refresh)
+  const byId = new Map((result.rows ?? []).map((row) => [row.item_id, row.inserted]))
+  const inserted = ids.filter((id) => byId.get(id) === true)
+  const already = ids.filter((id) => byId.get(id) === false)
+  if (inserted.length === 0 && already.length === 0) return NOTHING_RECEIVED
+  if (inserted.length === 0) return ids.length === 1 ? ALREADY_RECEIVED : SOME_ALREADY_RECEIVED
+  if (already.length > 0) return SOME_ALREADY_RECEIVED
+  return null
+}
+
 /** Applies a judge decision only when the caller reports that the expected row changed. */
 export async function reviewSubmission(input: ReviewInput): Promise<string | null> {
   if (!input.judgeId) return JUDGES_ONLY
@@ -653,8 +718,12 @@ export function useHunt() {
   const [judgeId, setJudgeId] = useState<string | null>(null)
   const [items, setItems] = useState<Item[]>([])
   const [subs, setSubs] = useState<SubmissionWithRefs[]>([])
+  const [receipts, setReceipts] = useState<IrlReceipt[]>([])
+  const [receiptsActive, setReceiptsActive] = useState(false)
+  const [teams, setTeams] = useState<TeamRef[]>([])
   const [busy, setBusy] = useState<Record<string, BusyKind>>({})
   const [reviewing, setReviewing] = useState<Record<string, true>>({})
+  const [receiving, setReceiving] = useState(false)
   const [err, setErr] = useState('')
   const [clock, setClock] = useState<StoredClock | null>(null)
   const [clockError, setClockError] = useState('')
@@ -662,7 +731,9 @@ export function useHunt() {
   const [offsetMs, setOffsetMs] = useState(0)
   const started = useRef(false)
   const loads = useRef(createLoadGate())
+  const receiptLoads = useRef(createLoadGate())
   const reviewingIds = useRef(new Set<string>())
+  const receivingIds = useRef(new Set<string>())
   const clockGen = useRef(0)
   const clockRef = useRef<StoredClock | null>(null)
 
@@ -680,6 +751,31 @@ export function useHunt() {
     setSubs(data ?? [])
     setErr((prev) => (prev === PHOTOS_ERR ? '' : prev))
     return null
+  }, [])
+
+  const loadReceipts = useCallback(async () => {
+    const gen = receiptLoads.current.start()
+    const { data, error } = await sb
+      .from('irl_receipts')
+      .select('receipt_id, fk_team_id, fk_item_id, received_by, received_at')
+    if (!receiptLoads.current.isCurrent(gen)) return
+    if (error) {
+      if (receiptsUnavailable(error)) {
+        setReceiptsActive(false)
+        return
+      }
+      setErr(RECEIPTS_ERR)
+      return
+    }
+    setReceipts(data ?? [])
+    setReceiptsActive(true)
+    setErr((prev) => (prev === RECEIPTS_ERR ? '' : prev))
+  }, [])
+
+  const loadTeams = useCallback(async () => {
+    const { data, error } = await sb.from('teams').select('team_id, team_name').order('team_name')
+    if (error) return
+    setTeams(data ?? [])
   }, [])
 
   const loadMe = useCallback(async () => {
@@ -718,11 +814,13 @@ export function useHunt() {
     setJudgeId(jid)
     const inGame = !!player?.fk_team_id || !!jid
     const subsError = inGame ? await loadSubs() : null
+    if (inGame) await loadReceipts()
+    if (jid) await loadTeams()
     if (!subsError && teamError) setErr('Couldn’t load your team name. Refresh and try again.')
     else if (!subsError && judgeError) setErr('Couldn’t verify judge access. Refresh and try again.')
     setScreen(inGame ? 'app' : 'join')
     return { player, judgeId: jid, error: null }
-  }, [loadSubs])
+  }, [loadSubs, loadReceipts, loadTeams])
 
   const loadClock = useCallback(async (): Promise<StoredClock | null> => {
     const gen = ++clockGen.current
@@ -786,8 +884,18 @@ export function useHunt() {
   useEffect(() => {
     if (screen !== 'app') return
     let t: number | undefined
-    const refresh = () => { window.clearTimeout(t); t = window.setTimeout(loadSubs, 300) }
-    const ch = sb.channel('subs').on('postgres_changes', { event: '*', schema: 'public', table: 'submissions' }, refresh).subscribe()
+    const refresh = () => {
+      window.clearTimeout(t)
+      t = window.setTimeout(() => {
+        void loadSubs()
+        void loadReceipts()
+        if (judgeId) void loadTeams()
+      }, 300)
+    }
+    const ch = sb.channel('subs')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'submissions' }, refresh)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'irl_receipts' }, refresh)
+      .subscribe()
     const onVisible = () => { if (!document.hidden) refresh() }
     document.addEventListener('visibilitychange', onVisible)
     return () => {
@@ -795,7 +903,7 @@ export function useHunt() {
       sb.removeChannel(ch)
       document.removeEventListener('visibilitychange', onVisible)
     }
-  }, [screen, loadSubs])
+  }, [screen, judgeId, loadSubs, loadReceipts, loadTeams])
 
   // The row is the clock. The interval only redraws; it does not decide the phase.
   useEffect(() => {
@@ -858,8 +966,13 @@ export function useHunt() {
     setMe(null)
     setJudgeId(null)
     setSubs([])
+    setReceipts([])
+    setReceiptsActive(false)
+    setTeams([])
     setReviewing({})
     reviewingIds.current.clear()
+    receivingIds.current.clear()
+    setReceiving(false)
     setErr('')
     const { error: signInError } = await sb.auth.signInAnonymously()
     setScreen('join')
@@ -1038,6 +1151,9 @@ export function useHunt() {
   /** Judges only. Returns an error message, or null on success. A second click while this photo is saving is ignored. */
   const review = async (s: SubmissionWithRefs, status: SubmissionStatus): Promise<string | null> => {
     if (!judgeId) return JUDGES_ONLY
+    const item = s.fk_item_id ? items.find((i) => i.item_id === s.fk_item_id) : undefined
+    const blocked = reviewAllowed(item?.item_type)
+    if (blocked) return blocked
     if (!claimAction(reviewingIds.current, s.submission_id)) return null
     setReviewing(current => ({ ...current, [s.submission_id]: true }))
     try {
@@ -1186,14 +1302,44 @@ export function useHunt() {
     return null
   }
 
+  /** Judges only. One receipt row per team and item, including when several items are selected. */
+  const receiveItems = async (teamId: string, itemIds: string[]): Promise<string | null | undefined> => {
+    if (!judgeId) return JUDGES_ONLY
+    if (!receiptsActive) return RECEIPTS_UNAVAILABLE
+    if (!claimAction(receivingIds.current, teamId)) return undefined
+    setReceiving(true)
+    try {
+      return await receiveIrlItems({
+        judgeId,
+        teamId,
+        itemIds,
+        receive: async (ids) => {
+          const { data, error } = await sb.rpc('receive_irl_items', {
+            p_team_id: teamId,
+            p_item_ids: ids,
+          })
+          return { error, rows: data ?? null }
+        },
+        refresh: async () => { await loadReceipts() },
+      })
+    } finally {
+      receivingIds.current.delete(teamId)
+      setReceiving(false)
+    }
+  }
+
   return {
     screen,
     me,
     judge: judgeId !== null,
     items,
     subs,
+    receipts,
+    receiptsActive,
+    teams,
     busy,
     reviewing,
+    receiving,
     err,
     setErr,
     join,
@@ -1204,6 +1350,7 @@ export function useHunt() {
     checkOff,
     removePhoto,
     review,
+    receiveItems,
     saveHuntTiming,
     startHunt,
     resetHunt,
