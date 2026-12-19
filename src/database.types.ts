@@ -305,6 +305,10 @@ export type Database = {
         Args: { p_item_ids: string[]; p_team_id: string }
         Returns: { inserted: boolean; item_id: string }[]
       }
+      unreceive_irl_item: {
+        Args: { p_item_id: string; p_team_id: string }
+        Returns: boolean
+      }
       replace_team_photo: {
         Args: {
           p_item_id: string

@@ -33,6 +33,7 @@ export const RECEIVE_ERR = 'Couldn’t record that receipt. Try again.'
 export const ALREADY_RECEIVED = 'Another judge already received that item.'
 export const SOME_ALREADY_RECEIVED = 'Some items were already received. Points were awarded once.'
 export const NOTHING_RECEIVED = 'Nothing was received.'
+export const UNRECEIVE_ERR = 'Couldn’t unreceive that item. Try again.'
 export const RECEIPTS_ERR = 'Couldn’t load IRL receipts. Check your connection and try again.'
 export const RECEIPTS_UNAVAILABLE = 'IRL receiving is not available until the database update is applied.'
 export const PERMISSION_ERR = 'You no longer have permission to perform this action.'
@@ -639,8 +640,8 @@ export function receiptsUnavailable(error: unknown): boolean {
   if (error == null || typeof error !== 'object') return false
   const code = 'code' in error ? String((error as { code: unknown }).code ?? '') : ''
   const message = 'message' in error ? String((error as { message: unknown }).message ?? '') : ''
-  if (code === 'PGRST205' || code === '42P01' || code === 'PGRST204') return true
-  return /irl_receipts/i.test(message) && /schema cache|does not exist|could not find/i.test(message)
+  if (code === 'PGRST205' || code === '42P01' || code === 'PGRST204' || code === 'PGRST202') return true
+  return /irl_receipts|unreceive_irl_item/i.test(message) && /schema cache|does not exist|could not find/i.test(message)
 }
 
 export type ReceiptWrite = { item_id: string; inserted: boolean }
@@ -683,6 +684,40 @@ export async function receiveIrlItems(input: {
   if (inserted.length === 0 && already.length === 0) return NOTHING_RECEIVED
   if (inserted.length === 0) return ids.length === 1 ? ALREADY_RECEIVED : SOME_ALREADY_RECEIVED
   if (already.length > 0) return SOME_ALREADY_RECEIVED
+  return null
+}
+
+/**
+ * Removes the current receipt row. A missing row is already Not Received.
+ * Found stays on the team's submission.
+ */
+export async function unreceiveIrlItem(input: {
+  judgeId: string | null
+  teamId: string
+  itemId: string
+  unreceive: () => Promise<{ error: unknown; deleted: boolean | null }>
+  refresh: () => Promise<void>
+}): Promise<string | null> {
+  if (!input.judgeId) return JUDGES_ONLY
+  if (!input.teamId || !input.itemId) return 'Select an item to unreceive.'
+  let result: { error: unknown; deleted: boolean | null }
+  try {
+    result = await input.unreceive()
+  } catch (e) {
+    logFailure('IRL unreceive failed', e)
+    await refreshQuietly(input.refresh)
+    return CONNECTION_UNSURE
+  }
+  if (result.error) {
+    logFailure('IRL unreceive failed', result.error)
+    if (isUncertainFailure(result.error)) {
+      await refreshQuietly(input.refresh)
+      return CONNECTION_UNSURE
+    }
+    if (receiptsUnavailable(result.error)) return RECEIPTS_UNAVAILABLE
+    return isPermissionFailure(result.error) ? PERMISSION_ERR : UNRECEIVE_ERR
+  }
+  await refreshQuietly(input.refresh)
   return null
 }
 
@@ -1328,6 +1363,32 @@ export function useHunt() {
     }
   }
 
+  /** Judges only. Deletes the current receipt row and leaves Found unchanged. */
+  const unreceiveItem = async (teamId: string, itemId: string): Promise<string | null | undefined> => {
+    if (!judgeId) return JUDGES_ONLY
+    if (!receiptsActive) return RECEIPTS_UNAVAILABLE
+    if (!claimAction(receivingIds.current, teamId)) return undefined
+    setReceiving(true)
+    try {
+      return await unreceiveIrlItem({
+        judgeId,
+        teamId,
+        itemId,
+        unreceive: async () => {
+          const { data, error } = await sb.rpc('unreceive_irl_item', {
+            p_team_id: teamId,
+            p_item_id: itemId,
+          })
+          return { error, deleted: data ?? null }
+        },
+        refresh: async () => { await loadReceipts() },
+      })
+    } finally {
+      receivingIds.current.delete(teamId)
+      setReceiving(false)
+    }
+  }
+
   return {
     screen,
     me,
@@ -1351,6 +1412,7 @@ export function useHunt() {
     removePhoto,
     review,
     receiveItems,
+    unreceiveItem,
     saveHuntTiming,
     startHunt,
     resetHunt,

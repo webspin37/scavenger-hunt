@@ -982,6 +982,7 @@ export function IrlReceivingTab({
   receiptsActive,
   receiving,
   onReceive,
+  onUnreceive,
 }: {
   items: Item[];
   teams: TeamRef[];
@@ -990,6 +991,7 @@ export function IrlReceivingTab({
   receiptsActive: boolean;
   receiving: boolean;
   onReceive: (teamId: string, itemIds: string[]) => void;
+  onUnreceive: (teamId: string, itemId: string) => void;
 }) {
   const [teamId, setTeamId] = useState<string | null>(null);
   const [awaitingOnly, setAwaitingOnly] = useState(false);
@@ -1120,7 +1122,16 @@ export function IrlReceivingTab({
               </div>
             </div>
             {got ? (
-              <span className="item-status is-ok">Received</span>
+              <button
+                type="button"
+                className="alt sm"
+                disabled={receiving || !activeTeamId}
+                onClick={() => {
+                  if (activeTeamId) onUnreceive(activeTeamId, item.item_id);
+                }}
+              >
+                Unreceive
+              </button>
             ) : (
               <button
                 type="button"
@@ -1302,6 +1313,13 @@ function App(): ReactNode {
     else setToast(itemIds.length === 1 ? "Received" : `Received ${itemIds.length} items`);
   };
 
+  const onUnreceive = async (teamId: string, itemId: string) => {
+    const e = await h.unreceiveItem(teamId, itemId);
+    if (e === undefined) return;
+    if (e) setToast(e);
+    else setToast("Unreceived");
+  };
+
   const judgeClockControls = h.judge && h.huntClock.ready ? (
     !h.huntClock.started ? (
       <button
@@ -1477,6 +1495,7 @@ function App(): ReactNode {
             receiptsActive={h.receiptsActive}
             receiving={h.receiving}
             onReceive={(teamId, itemIds) => void onReceive(teamId, itemIds)}
+            onUnreceive={(teamId, itemId) => void onUnreceive(teamId, itemId)}
           />
         )}
         {activeTab === "scores" && (

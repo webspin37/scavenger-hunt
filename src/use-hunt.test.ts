@@ -34,6 +34,7 @@ import {
   PHOTO_ACCEPTED,
   RECEIVE_ERR,
   SOME_ALREADY_RECEIVED,
+  UNRECEIVE_ERR,
   checkOffTeamItem,
   claimAction,
   createLoadGate,
@@ -41,6 +42,7 @@ import {
   photoSizeError,
   receiptsUnavailable,
   receiveIrlItems,
+  unreceiveIrlItem,
   reviewAllowed,
   reviewSubmission,
   saveTeamPhoto,
@@ -740,6 +742,32 @@ describe('IRL found and received scores', () => {
     expect(scored.official.IRL).toBe(4)
     expect(scored.pendingIrlPoints).toBe(0)
   })
+
+  it('adds, removes, and restores IRL points across receive, unreceive, and receive', () => {
+    const receipt: ScoreInputReceipt = {
+      fk_item_id: 'irl-2',
+      fk_team_id: 'team-1',
+      received_at: '2026-12-18T00:00:00.000Z',
+    }
+    const foundIrl2: ScoreInputSub = {
+      fk_item_id: 'irl-2',
+      fk_team_id: 'team-1',
+      submission_status: STATUS.submitted,
+    }
+
+    const received = scoreTeam(items, [foundIrl2], [receipt], 'team-1')
+    expect(received.official.IRL).toBe(7)
+    expect(received.pendingIrlPoints).toBe(0)
+
+    const unreceived = scoreTeam(items, [foundIrl2], [], 'team-1')
+    expect(unreceived.official.IRL).toBe(0)
+    expect(unreceived.pendingIrlPoints).toBe(7)
+    expect(unreceived.pendingIrlCount).toBe(1)
+
+    const receivedAgain = scoreTeam(items, [foundIrl2], [receipt], 'team-1')
+    expect(receivedAgain.official.IRL).toBe(7)
+    expect(receivedAgain.pendingIrlPoints).toBe(0)
+  })
 })
 
 describe('who can see submissions', () => {
@@ -848,7 +876,61 @@ describe('receive IRL items', () => {
     expect(reviewAllowed(ITEM_TYPE.video)).toBeNull()
     expect(reviewAllowed(ITEM_TYPE.any)).toBeNull()
     expect(receiptsUnavailable({ code: 'PGRST205', message: 'irl_receipts' })).toBe(true)
+    expect(receiptsUnavailable({ code: 'PGRST202', message: 'Could not find the function public.unreceive_irl_item' })).toBe(true)
     expect(receiptsUnavailable({ code: '42501', message: 'permission denied' })).toBe(false)
+  })
+})
+
+describe('unreceive IRL items', () => {
+  function attempt(over: { judgeId?: string | null } = {}) {
+    const calls: string[] = []
+    const input = {
+      judgeId: 'judgeId' in over ? over.judgeId ?? null : 'judge-1',
+      teamId: 'team-1',
+      itemId: 'irl-1',
+      unreceive: async (): Promise<{ error: unknown; deleted: boolean | null }> => {
+        calls.push('unreceive:irl-1')
+        return { error: null, deleted: true }
+      },
+      refresh: async () => { calls.push('refresh') },
+    }
+    return { input, calls }
+  }
+
+  it('does not let a player unreceive an item', async () => {
+    const { input, calls } = attempt({ judgeId: null })
+    expect(await unreceiveIrlItem(input)).toBe(JUDGES_ONLY)
+    expect(calls).toEqual([])
+  })
+
+  it('unreceives a received item and refreshes receipts', async () => {
+    const { input, calls } = attempt()
+    expect(await unreceiveIrlItem(input)).toBeNull()
+    expect(calls).toEqual(['unreceive:irl-1', 'refresh'])
+  })
+
+  it('treats an already unreceived item as current Not Received', async () => {
+    const { input, calls } = attempt()
+    input.unreceive = async () => {
+      calls.push('unreceive:irl-1')
+      return { error: null, deleted: false }
+    }
+    expect(await unreceiveIrlItem(input)).toBeNull()
+    expect(calls).toEqual(['unreceive:irl-1', 'refresh'])
+  })
+
+  it('does not change receipt status when the database refuses the caller', async () => {
+    const { input, calls } = attempt()
+    input.unreceive = async () => ({ error: { code: '42501', message: 'permission denied' }, deleted: null })
+    expect(await unreceiveIrlItem(input)).toBe(PERMISSION_ERR)
+    expect(calls).toEqual([])
+  })
+
+  it('reports a definite database failure without treating it as an unreceive', async () => {
+    const { input, calls } = attempt()
+    input.unreceive = async () => ({ error: { code: '23514', message: 'Only IRL items can be received' }, deleted: null })
+    expect(await unreceiveIrlItem(input)).toBe(UNRECEIVE_ERR)
+    expect(calls).toEqual([])
   })
 })
 

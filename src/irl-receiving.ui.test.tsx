@@ -60,6 +60,7 @@ describe('IRL receiving screen', () => {
         receiptsActive
         receiving={false}
         onReceive={() => {}}
+        onUnreceive={() => {}}
       />,
     )
     expect(html).toContain('Red')
@@ -74,7 +75,7 @@ describe('IRL receiving screen', () => {
     expect(html).not.toContain('Photo clue')
   })
 
-  it('marks a received item and does not offer Receive again', () => {
+  it('marks a received item and offers Unreceive', () => {
     const html = renderToStaticMarkup(
       <IrlReceivingTab
         items={[irl('leaf', 'Pressed leaf', 4)]}
@@ -84,12 +85,14 @@ describe('IRL receiving screen', () => {
         receiptsActive
         receiving={false}
         onReceive={() => {}}
+        onUnreceive={() => {}}
       />,
     )
     expect(html).toContain('class="item received"')
-    expect(html).toContain('Received')
+    expect(html).toContain('4 points · Found · Received')
     expect(html).toContain('Official IRL points: 4')
     expect(html).toContain('Pending: 0')
+    expect(html).toContain('>Unreceive<')
     expect(html).not.toContain('>Receive<')
   })
 
@@ -103,6 +106,7 @@ describe('IRL receiving screen', () => {
         receiptsActive={false}
         receiving={false}
         onReceive={() => {}}
+        onUnreceive={() => {}}
       />,
     )
     expect(html).toContain('database update is applied')
