@@ -33,7 +33,7 @@ import {
   rowsForViewer,
   scoreTeam,
 } from "./types";
-import type { IrlReceipt, Item, PlayerWithTeam, ScoreBuckets, SubmissionStatus, SubmissionWithRefs, TeamRef } from "./types";
+import type { IrlReceipt, Item, MediaKind, PlayerWithTeam, ScoreBuckets, SubmissionStatus, SubmissionWithRefs, TeamRef } from "./types";
 import "./style.css";
 
 type Tab = "hunt" | "gallery" | "receive" | "scores";
@@ -269,6 +269,18 @@ function itemClosedStatus(s: SubmissionWithRefs | undefined): {
   return { label: "Not completed", tone: "idle" };
 }
 
+export function shouldShowFor(
+  item: Pick<Item, "item_type">,
+  submission: Pick<SubmissionWithRefs, "photo_path"> | undefined,
+  method: MediaKind,
+) {
+  // Players can switch methods on Any items after removing the current submission.
+  if (item.item_type === ITEM_TYPE.any && submission) return mediaKind(submission.photo_path) === method;
+  if (method === "checkoff") return allowsCheckoff(item.item_type);
+  if (method === "photo") return allowsPhoto(item.item_type);
+  return allowsVideo(item.item_type);
+}
+
 function HuntTab({
   items,
   subs,
@@ -333,9 +345,9 @@ function HuntTab({
             : "";
         const itemBusy = busy[i.item_id];
         const closed = !photosOpen;
-        const showCheckoff = allowsCheckoff(i.item_type) && !accepted;
-        const showPhoto = allowsPhoto(i.item_type) && !accepted;
-        const showVideo = allowsVideo(i.item_type) && !accepted;
+        const showCheckoff = shouldShowFor(i, s, "checkoff");
+        const showPhoto = shouldShowFor(i, s, "photo");
+        const showVideo = shouldShowFor(i, s, "video");
         const rejectLabel =
           kind === "checkoff"
             ? "A judge rejected this checkoff. Try again."
