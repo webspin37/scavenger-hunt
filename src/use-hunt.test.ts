@@ -7,6 +7,7 @@ import {
   allowsCheckoff,
   allowsPhoto,
   allowsVideo,
+  anySelectionWouldOverwrite,
   countsForScore,
   emptyScoreBuckets,
   irlAwaitingCount,
@@ -614,6 +615,17 @@ describe('item type helpers', () => {
     expect(allowsPhoto(ITEM_TYPE.irl)).toBe(false)
     expect(allowsVideo(ITEM_TYPE.video)).toBe(true)
     expect(allowsVideo(ITEM_TYPE.photo)).toBe(false)
+  })
+
+  it('warns only when an Any item switches to a different completion method', () => {
+    expect(anySelectionWouldOverwrite(ITEM_TYPE.any, undefined, 'photo')).toBe(false)
+    expect(anySelectionWouldOverwrite(ITEM_TYPE.any, { photo_path: null }, 'checkoff')).toBe(false)
+    expect(anySelectionWouldOverwrite(ITEM_TYPE.any, { photo_path: null }, 'photo')).toBe(true)
+    expect(anySelectionWouldOverwrite(ITEM_TYPE.any, { photo_path: 'team/item.jpg' }, 'video')).toBe(true)
+    expect(anySelectionWouldOverwrite(ITEM_TYPE.any, { photo_path: 'team/item.jpg' }, 'photo')).toBe(false)
+    expect(anySelectionWouldOverwrite(ITEM_TYPE.any, { photo_path: 'team/item.mp4' }, 'checkoff')).toBe(true)
+    expect(anySelectionWouldOverwrite(ITEM_TYPE.photo, { photo_path: 'team/item.jpg' }, 'photo')).toBe(false)
+    expect(anySelectionWouldOverwrite(ITEM_TYPE.irl, { photo_path: null }, 'checkoff')).toBe(false)
   })
 
   it('infers media kind from the stored path', () => {

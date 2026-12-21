@@ -1,6 +1,7 @@
 import {
   useEffect,
   useMemo,
+  useRef,
   useState,
   type CSSProperties,
   type FormEvent,
@@ -27,13 +28,14 @@ import {
   allowsCheckoff,
   allowsPhoto,
   allowsVideo,
+  anySelectionWouldOverwrite,
   countsOfficial,
   irlAwaitingCount,
   mediaKind,
   rowsForViewer,
   scoreTeam,
 } from "./types";
-import type { IrlReceipt, Item, PlayerWithTeam, ScoreBuckets, SubmissionStatus, SubmissionWithRefs, TeamRef } from "./types";
+import type { IrlReceipt, Item, MediaKind, PlayerWithTeam, ScoreBuckets, SubmissionStatus, SubmissionWithRefs, TeamRef } from "./types";
 import "./style.css";
 
 type Tab = "hunt" | "gallery" | "receive" | "scores";
@@ -294,6 +296,14 @@ function HuntTab({
   onToggleCheckOff: (i: Item, s: SubmissionWithRefs | undefined) => void;
   onDelete: (s: SubmissionWithRefs) => void;
 }) {
+  const [pendingOverwrite, setPendingOverwrite] = useState<{
+    item: Item;
+    next: MediaKind;
+    submission: SubmissionWithRefs | undefined;
+  } | null>(null);
+  const photoInputs = useRef<Record<string, HTMLInputElement | null>>({});
+  const videoInputs = useRef<Record<string, HTMLInputElement | null>>({});
+  const skipOverwriteConfirm = useRef<string | null>(null);
   const teamId = me.fk_team_id ?? "";
   const mine = new Map(
     subs
@@ -373,6 +383,9 @@ function HuntTab({
             : useReceipt
               ? `Mark ${i.item_name} found`
               : `Mark ${i.item_name} complete`;
+        const requestOverwrite = (next: MediaKind) => {
+          setPendingOverwrite({ item: i, next, submission: s });
+        };
         return (
           <div key={i.item_id} className={"item" + (ok ? " done" : "")}>
             <div className="badge">{ok ? "✓" : i.item_points}</div>
@@ -438,7 +451,13 @@ function HuntTab({
                       title={checkLabel}
                       aria-pressed={checkedOff}
                       aria-busy={checkBusy || undefined}
-                      onClick={() => onToggleCheckOff(i, s)}
+                      onClick={() => {
+                        if (!checkedOff && anySelectionWouldOverwrite(i.item_type, s, "checkoff")) {
+                          requestOverwrite("checkoff");
+                          return;
+                        }
+                        onToggleCheckOff(i, s);
+                      }}
                     >
                       {checkBusy ? <IconSpinner /> : <IconCheckbox checked={checkedOff} />}
                     </button>
@@ -455,10 +474,23 @@ function HuntTab({
                     >
                       {itemBusy === "upload" ? <IconSpinner /> : <IconCamera />}
                       <input
+                        ref={(el) => {
+                          photoInputs.current[i.item_id] = el;
+                        }}
                         type="file"
                         accept="image/*"
                         aria-label={photoLabel}
                         disabled={!!itemBusy}
+                        onClick={(e) => {
+                          if (skipOverwriteConfirm.current === `${i.item_id}:photo`) {
+                            skipOverwriteConfirm.current = null;
+                            return;
+                          }
+                          if (anySelectionWouldOverwrite(i.item_type, s, "photo")) {
+                            e.preventDefault();
+                            requestOverwrite("photo");
+                          }
+                        }}
                         onChange={(e) => {
                           const file = e.currentTarget.files?.[0];
                           e.currentTarget.value = "";
@@ -479,10 +511,23 @@ function HuntTab({
                     >
                       {itemBusy === "upload" ? <IconSpinner /> : <IconVideo />}
                       <input
+                        ref={(el) => {
+                          videoInputs.current[i.item_id] = el;
+                        }}
                         type="file"
                         accept={VIDEO_ACCEPT}
                         aria-label={videoLabel}
                         disabled={!!itemBusy}
+                        onClick={(e) => {
+                          if (skipOverwriteConfirm.current === `${i.item_id}:video`) {
+                            skipOverwriteConfirm.current = null;
+                            return;
+                          }
+                          if (anySelectionWouldOverwrite(i.item_type, s, "video")) {
+                            e.preventDefault();
+                            requestOverwrite("video");
+                          }
+                        }}
                         onChange={(e) => {
                           const file = e.currentTarget.files?.[0];
                           e.currentTarget.value = "";
@@ -497,11 +542,49 @@ function HuntTab({
           </div>
         );
       })}
+      {pendingOverwrite && (
+        <Dialog
+          title="Overwrite previous selection?"
+          onClose={() => setPendingOverwrite(null)}
+          actions={
+            <>
+              <button
+                type="button"
+                className="alt"
+                onClick={() => setPendingOverwrite(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const pending = pendingOverwrite;
+                  setPendingOverwrite(null);
+                  if (pending.next === "checkoff") {
+                    onToggleCheckOff(pending.item, pending.submission);
+                    return;
+                  }
+                  skipOverwriteConfirm.current = `${pending.item.item_id}:${pending.next}`;
+                  const input =
+                    pending.next === "photo"
+                      ? photoInputs.current[pending.item.item_id]
+                      : videoInputs.current[pending.item.item_id];
+                  input?.click();
+                }}
+              >
+                Continue
+              </button>
+            </>
+          }
+        >
+          <p>The previous selection will be overwritten.</p>
+        </Dialog>
+      )}
     </>
   );
 }
 
-function GalleryTab({
+export function GalleryTab({
   itemsById,
   subs,
   me,
@@ -522,13 +605,16 @@ function GalleryTab({
   onReview: (s: SubmissionWithRefs, status: SubmissionStatus) => void;
   onDelete: (s: SubmissionWithRefs) => void;
 }) {
-  if (!subs.length)
+  const gallerySubs = subs.filter((s) => {
+    const item = s.fk_item_id ? itemsById.get(s.fk_item_id) : undefined;
+    return item?.item_type !== ITEM_TYPE.irl;
+  });
+  if (!gallerySubs.length)
     return <p className="msg">No submissions yet. The first one sets the pace.</p>;
   return (
     <>
-      {subs.map((s) => {
+      {gallerySubs.map((s) => {
         const item = s.fk_item_id ? itemsById.get(s.fk_item_id) : undefined;
-        const irl = item?.item_type === ITEM_TYPE.irl;
         const rejected = s.submission_status === STATUS.rejected;
         const reviewBusy = Object.keys(reviewing).length > 0;
         const kind = mediaKind(s.photo_path);
@@ -571,7 +657,7 @@ function GalleryTab({
               </div>
             )}
             {kind === "checkoff" && (
-              <div className="shot-checkoff">{irl ? "Found" : "Checked off"}</div>
+              <div className="shot-checkoff">Checked off</div>
             )}
             <div className="m">
               <div>
@@ -588,9 +674,6 @@ function GalleryTab({
                 {s.submission_status === STATUS.accepted && (
                   <div className="note">Accepted</div>
                 )}
-                {judge && irl && (
-                  <div className="note">Found by the team. Receive it on the Receive tab.</div>
-                )}
               </div>
               <div className="gallery-actions">
                 {canDelete && kind === "checkoff" && (
@@ -603,7 +686,7 @@ function GalleryTab({
                     Undo
                   </button>
                 )}
-                {judge && !irl && (
+                {judge && (
                   <div>
                     {s.submission_status !== STATUS.accepted && (
                       <button

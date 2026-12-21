@@ -167,6 +167,16 @@ export function allowsVideo(itemType: ItemType): boolean {
   return itemType === ITEM_TYPE.video || itemType === ITEM_TYPE.any
 }
 
+/** True when an Any item already has a different completion method selected. */
+export function anySelectionWouldOverwrite(
+  itemType: ItemType,
+  submission: Pick<Submission, 'photo_path'> | undefined,
+  next: MediaKind,
+): boolean {
+  if (itemType !== ITEM_TYPE.any || !submission) return false
+  return mediaKind(submission.photo_path) !== next
+}
+
 // Table rows come from the generated database types.
 export type Team = Tables<'teams'>
 export type Player = Tables<'players'>
