@@ -4,8 +4,10 @@ import {
   ACTIVE_YELLOW_UNTIL,
   SUBMISSIONS_CLOSED,
   activeHuntColor,
+  clockRuntime,
   describeClock,
   durationFieldError,
+  formatCountdown,
   formatRemaining,
   huntPhase,
   huntTimingMessage,
@@ -18,6 +20,7 @@ import {
 
 const start = Date.UTC(2026, 0, 1, 15, 0, 0)
 const durations = { strategyMinutes: 5, activeMinutes: 120, graceMinutes: 5 }
+const run = { startedAt: new Date(start).toISOString(), endedAt: null, pausedAt: null, pausedMs: 0 }
 const minute = 60_000
 
 describe('hunt phase', () => {
@@ -48,114 +51,111 @@ describe('hunt phase', () => {
   })
 
   it('uses the server offset instead of a running counter', () => {
-    const row = {
-      strategyMinutes: 5,
-      activeMinutes: 120,
-      graceMinutes: 5,
-      startedAt: new Date(start).toISOString(),
-      pausedAt: null,
-      pausedMs: 0,
-    }
-    const early = describeClock(row, start, 0)
-    const late = describeClock(row, start - minute, minute)
-    expect(early.phase).toBe('strategy')
-    expect(late.phase).toBe(early.phase)
-    expect(late.timeLabel).toBe(early.timeLabel)
-    expect(describeClock({ ...row, startedAt: null }, start, 0).phase).toBe('waiting')
-    expect(describeClock({ ...row, startedAt: 'not-a-time' }, start, 0).open).toBe(false)
+    const server = describeClock(durations, clockRuntime(run, start, 0))
+    const behind = describeClock(durations, clockRuntime(run, start - minute, minute))
+    expect(server.phase).toBe('strategy')
+    expect(server.remainingMs).toBe(5 * minute)
+    expect(behind).toEqual(server)
+  })
+
+  it.each([['strategy', 2], ['active', 15], ['grace', 128]] as const)(
+    'shows the elapsed closed clock when a judge ends %s, even while paused', (phase, minutes) => {
+      const now = start + minutes * minute
+      const endedAt = new Date(now).toISOString()
+      const elapsed = describeClock(durations, clockRuntime(run, start + 130 * minute, 0))
+      expect(describeClock(durations, clockRuntime(run, now, 0)).phase).toBe(phase)
+      for (const pausedAt of [null, endedAt]) {
+        const ended = clockRuntime({ ...run, endedAt, pausedAt }, now, 0)
+        expect(describeClock(durations, ended)).toEqual(elapsed)
+      }
+    },
+  )
+
+  it('distinguishes a missing start from unreadable timestamps', () => {
+    const now = start + 10 * minute
+    const waiting = clockRuntime({ ...run, startedAt: null }, now, 0)
+    const badStart = clockRuntime({ ...run, startedAt: 'not-a-time' }, now, 0)
+    const badPause = clockRuntime({ ...run, pausedAt: 'not-a-time' }, now, 0)
+    expect(describeClock(durations, waiting)).toMatchObject({ phase: 'waiting', started: false, open: false })
+    expect(describeClock(durations, badStart)).toMatchObject({ phase: 'closed', started: false, open: false })
+    expect(describeClock(durations, badPause)).toMatchObject({ phase: 'closed', started: true, open: false })
   })
 })
 
 describe('pause and resume', () => {
-  const rowBase = {
-    strategyMinutes: 5,
-    activeMinutes: 120,
-    graceMinutes: 5,
-    startedAt: new Date(start).toISOString(),
-    pausedAt: null as string | null,
-    pausedMs: 0,
-  }
-
   it('freezes remaining time and phase while paused', () => {
     const pausedAt = start + 30 * minute
-    const paused = describeClock({
-      ...rowBase,
-      pausedAt: new Date(pausedAt).toISOString(),
-      pausedMs: 0,
-    }, pausedAt, 0)
-    const later = describeClock({
-      ...rowBase,
-      pausedAt: new Date(pausedAt).toISOString(),
-      pausedMs: 0,
-    }, pausedAt + 20 * minute, 0)
+    const frozen = { ...run, pausedAt: new Date(pausedAt).toISOString() }
+    const paused = describeClock(durations, clockRuntime(frozen, pausedAt, 0))
+    const later = describeClock(durations, clockRuntime(frozen, pausedAt + 20 * minute, minute))
     expect(paused.phase).toBe('active')
     expect(paused.paused).toBe(true)
     expect(paused.open).toBe(false)
-    expect(later.phase).toBe(paused.phase)
-    expect(later.timeLabel).toBe(paused.timeLabel)
-    expect(later.background).toBe(paused.background)
+    expect(later).toEqual(paused)
+    expect(formatCountdown(later)).toEqual({
+      timeLabel: '1:35:00',
+      background: 'hsl(142 42% 32%)',
+      text: '#f4f6ef',
+    })
   })
 
   it('continues the same remaining time after a completed pause', () => {
     const pauseStarted = start + 30 * minute
     const pauseEnded = pauseStarted + 10 * minute
-    const before = describeClock(rowBase, pauseStarted, 0)
-    const after = describeClock({
-      ...rowBase,
-      pausedAt: null,
-      pausedMs: 10 * minute,
-    }, pauseEnded, 0)
+    const before = describeClock(durations, clockRuntime(run, pauseStarted, 0))
+    const resumed = clockRuntime({ ...run, pausedMs: 10 * minute }, pauseEnded, 0)
+    const after = describeClock(durations, resumed)
     expect(before.phase).toBe('active')
     expect(after.phase).toBe('active')
     expect(after.paused).toBe(false)
     expect(after.open).toBe(true)
-    expect(after.timeLabel).toBe(before.timeLabel)
+    expect(after.remainingMs).toBe(before.remainingMs)
   })
 
   it('accumulates two completed pauses', () => {
-    const afterTwo = describeClock({
-      ...rowBase,
-      pausedMs: 15 * minute,
-    }, start + 5 * minute + 40 * minute + 15 * minute, 0)
-    const withoutPause = describeClock(rowBase, start + 5 * minute + 40 * minute, 0)
-    expect(afterTwo.phase).toBe(withoutPause.phase)
-    expect(afterTwo.timeLabel).toBe(withoutPause.timeLabel)
+    const now = start + 45 * minute
+    const afterTwo = clockRuntime({ ...run, pausedMs: 15 * minute }, now + 15 * minute, 0)
+    const withoutPause = clockRuntime(run, now, 0)
+    expect(describeClock(durations, afterTwo)).toEqual(describeClock(durations, withoutPause))
   })
 
   it('keeps the phase when paused at a strategy or active boundary', () => {
-    const atActive = describeClock({
-      ...rowBase,
-      pausedAt: new Date(start + 5 * minute).toISOString(),
-    }, start + 5 * minute, 0)
-    expect(atActive.phase).toBe('active')
-    const resumedActive = describeClock({
-      ...rowBase,
-      pausedMs: minute,
-    }, start + 5 * minute + minute, 0)
-    expect(resumedActive.phase).toBe('active')
+    const active = start + 5 * minute
+    const atActive = clockRuntime({ ...run, pausedAt: new Date(active).toISOString() }, active, 0)
+    const resumedActive = clockRuntime({ ...run, pausedMs: minute }, active + minute, 0)
+    expect(describeClock(durations, atActive)).toMatchObject({ phase: 'active', open: false })
+    expect(describeClock(durations, resumedActive)).toMatchObject({ phase: 'active', open: true })
 
-    const atGrace = describeClock({
-      ...rowBase,
-      pausedAt: new Date(start + 125 * minute).toISOString(),
-    }, start + 125 * minute, 0)
-    expect(atGrace.phase).toBe('grace')
-    const resumedGrace = describeClock({
-      ...rowBase,
-      pausedMs: 2 * minute,
-    }, start + 125 * minute + 2 * minute, 0)
-    expect(resumedGrace.phase).toBe('grace')
-    expect(resumedGrace.open).toBe(false)
+    const grace = start + 125 * minute
+    const atGrace = clockRuntime({ ...run, pausedAt: new Date(grace).toISOString() }, grace, 0)
+    const resumedGrace = clockRuntime({ ...run, pausedMs: 2 * minute }, grace + 2 * minute, 0)
+    expect(describeClock(durations, atGrace)).toMatchObject({ phase: 'grace', open: false })
+    expect(describeClock(durations, resumedGrace)).toMatchObject({ phase: 'grace', open: false })
   })
 
   it('does not treat a closed hunt as paused or open', () => {
-    const closed = describeClock(rowBase, start + 130 * minute, 0)
+    const closed = describeClock(durations, clockRuntime(run, start + 130 * minute, 0))
     expect(closed.phase).toBe('closed')
+    expect(closed.started).toBe(true)
     expect(closed.paused).toBe(false)
     expect(closed.open).toBe(false)
+    expect(formatCountdown(closed)).toEqual({ timeLabel: '0:00', background: null, text: null })
   })
 })
 
 describe('remaining time', () => {
+  it('counts down a one-minute hunt with both optional phases skipped', () => {
+    const shortest = { strategyMinutes: 0, activeMinutes: 1, graceMinutes: 0 }
+    const halfway = clockRuntime(run, start + minute / 2, 0)
+    expect(describeClock(shortest, halfway)).toMatchObject({
+      remainingMs: minute / 2,
+      progressRemaining: 0.5,
+      activeFraction: 0.5,
+    })
+    const over = clockRuntime(run, start + minute + 1, 0)
+    expect(describeClock(shortest, over).remainingMs).toBe(0)
+  })
+
   it('formats minutes and hours', () => {
     expect(formatRemaining(0)).toBe('0:00')
     expect(formatRemaining(59_000)).toBe('0:59')
@@ -169,17 +169,21 @@ describe('remaining time', () => {
     expect(overallRemainingRatio(start + 65 * minute, start, durations)).toBeCloseTo(0.5, 5)
     expect(overallRemainingRatio(start + 130 * minute, start, durations)).toBe(0)
     expect(overallRemainingRatio(start, null, durations)).toBe(0)
-    const pausedRow = {
-      strategyMinutes: durations.strategyMinutes,
-      activeMinutes: durations.activeMinutes,
-      graceMinutes: durations.graceMinutes,
-      startedAt: new Date(start).toISOString(),
-      pausedAt: new Date(start + 65 * minute).toISOString(),
-      pausedMs: 0,
-    }
-    const paused = describeClock(pausedRow, start + 80 * minute, 0)
+    const pausedRun = { ...run, pausedAt: new Date(start + 65 * minute).toISOString() }
+    const paused = describeClock(durations, clockRuntime(pausedRun, start + 80 * minute, 0))
     expect(paused.progressRemaining).toBeCloseTo(0.5, 5)
-    expect(describeClock(pausedRow, start + 90 * minute, 0).progressRemaining).toBe(paused.progressRemaining)
+    const later = describeClock(durations, clockRuntime(pausedRun, start + 90 * minute, 0))
+    expect(later.progressRemaining).toBe(paused.progressRemaining)
+  })
+
+  it('colors the countdown by active play and fills the header by the full hunt', () => {
+    const reading = describeClock(durations, clockRuntime(run, start + 95 * minute, 0))
+    expect(reading.progressRemaining).toBeCloseTo(35 / 130)
+    expect(formatCountdown(reading)).toEqual({
+      timeLabel: '30:00',
+      background: 'hsl(45 88% 57%)',
+      text: '#14201a',
+    })
   })
 })
 
@@ -221,11 +225,22 @@ describe('duration validation', () => {
 })
 
 describe('database error text', () => {
-  it('recognizes the submission window and a locked clock', () => {
+  it('recognizes the submission window and clock errors', () => {
     expect(submissionsClosedMessage({ code: '23514', message: SUBMISSIONS_CLOSED })).toBe(SUBMISSIONS_CLOSED)
     expect(submissionsClosedMessage({ code: '23514', message: 'A photo replacement needs an item, a team, and a file path' })).toBeNull()
-    expect(huntTimingMessage({ message: 'Hunt timing is locked. Reset the clock before changing it.' })).toMatch(/locked/)
     expect(huntTimingMessage({ message: 'The hunt cannot be paused in this state.' })).toMatch(/paused/)
+    expect(huntTimingMessage({ message: 'The hunt cannot be ended in this state.' })).toMatch(/cannot be ended/)
+    expect(huntTimingMessage({ message: 'The hunt has already ended.' })).toMatch(/already ended/)
     expect(huntTimingMessage({ message: 'duplicate key' })).toBeNull()
+  })
+
+  it('explains the timing lock without directing judges to a separate action', () => {
+    for (const message of [
+      'Hunt timing is locked. Reset the clock before changing it.',
+      'The start time cannot be moved. Reset the clock to start over.',
+      'End the hunt or wait for it to finish before resetting the clock.',
+    ]) {
+      expect(huntTimingMessage({ message })).toBe('Hunt timing is locked until the hunt ends.')
+    }
   })
 })

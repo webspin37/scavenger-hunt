@@ -1,0 +1,87 @@
+html:has(.highlights) {
+  overflow: hidden;
+}
+
+.confirm:has(> .highlights) {
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  padding: 0;
+}
+
+.confirm-card.highlights {
+  width: 100%;
+  height: 100%;
+  border-radius: 0;
+  background: var(--ink);
+  color: var(--chalk);
+  padding: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right))
+    max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+}
+
+.highlights > h2 {
+  position: absolute;
+  clip-path: inset(50%);
+}
+
+.highlights-view {
+  display: grid;
+  height: 100%;
+  grid-template: "stage stage stage" minmax(0, 1fr) "caption nav close" auto / minmax(0, 1fr) auto auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.highlights-stage {
+  grid-area: stage;
+  height: 100%;
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  place-items: center;
+}
+
+.highlights-stage :is(img, video) {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.highlights-caption {
+  grid-area: caption;
+  padding-inline: 6px;
+  font-size: clamp(14px, 1.3vw, 22px);
+  overflow-wrap: anywhere;
+  max-height: 3lh;
+  overflow: auto;
+}
+
+.highlights-caption span {
+  color: var(--hi);
+  margin-right: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.highlights-nav {
+  grid-area: nav;
+  display: flex;
+  gap: 8px;
+}
+
+.highlights-view button {
+  min-height: 44px;
+  padding-inline: 12px;
+}
+
+.highlights-view .highlights-close {
+  grid-area: close;
+  background: transparent;
+  border: 1px solid var(--mute);
+}
+
+@media (max-width: 600px) {
+  .highlights-view {
+    grid-template: "stage stage" minmax(0, 1fr) "caption caption" auto "nav close" auto / 1fr auto;
+  }
+
+  .highlights-caption {
+    max-height: min(4lh, 15svh);
+  }
+}

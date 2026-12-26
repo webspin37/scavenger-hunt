@@ -10,10 +10,44 @@ export type Database = {
   // Allows to automatically instantiate createClient with right options
   // instead of createClient<Database, { PostgrestVersion: 'XX' }>(URL, KEY)
   __InternalSupabase: {
-    PostgrestVersion: "17.1"
+    PostgrestVersion: "16.8"
   }
   public: {
     Tables: {
+      hunt: {
+        Row: {
+          active_minutes: number
+          ended_at: string | null
+          grace_minutes: number
+          hunt_id: number
+          paused_at: string | null
+          paused_ms: number
+          started_at: string | null
+          strategy_minutes: number
+        }
+        ComputedFields: never
+        Insert: {
+          active_minutes?: number
+          ended_at?: string | null
+          grace_minutes?: number
+          hunt_id?: number
+          paused_at?: string | null
+          paused_ms?: number
+          started_at?: string | null
+          strategy_minutes?: number
+        }
+        Update: {
+          active_minutes?: number
+          ended_at?: string | null
+          grace_minutes?: number
+          hunt_id?: number
+          paused_at?: string | null
+          paused_ms?: number
+          started_at?: string | null
+          strategy_minutes?: number
+        }
+        Relationships: []
+      }
       irl_receipts: {
         Row: {
           fk_item_id: string
@@ -27,8 +61,8 @@ export type Database = {
           fk_item_id: string
           fk_team_id: string
           receipt_id?: string
-          received_at?: string
-          received_by?: string
+          received_at: string
+          received_by: string
         }
         Update: {
           fk_item_id?: string
@@ -60,37 +94,6 @@ export type Database = {
             referencedColumns: ["judge_id"]
           },
         ]
-      }
-      hunt: {
-        Row: {
-          active_minutes: number
-          grace_minutes: number
-          hunt_id: number
-          paused_at: string | null
-          paused_ms: number
-          started_at: string | null
-          strategy_minutes: number
-        }
-        ComputedFields: never
-        Insert: {
-          active_minutes?: number
-          grace_minutes?: number
-          hunt_id?: number
-          paused_at?: string | null
-          paused_ms?: number
-          started_at?: string | null
-          strategy_minutes?: number
-        }
-        Update: {
-          active_minutes?: number
-          grace_minutes?: number
-          hunt_id?: number
-          paused_at?: string | null
-          paused_ms?: number
-          started_at?: string | null
-          strategy_minutes?: number
-        }
-        Relationships: []
       }
       items: {
         Row: {
@@ -135,18 +138,18 @@ export type Database = {
       }
       players: {
         Row: {
-          fk_team_id: string | null
+          fk_team_id: string
           player_id: string
           player_name: string
         }
         ComputedFields: never
         Insert: {
-          fk_team_id?: string | null
+          fk_team_id: string
           player_id?: string
           player_name: string
         }
         Update: {
-          fk_team_id?: string | null
+          fk_team_id?: string
           player_id?: string
           player_name?: string
         }
@@ -179,37 +182,46 @@ export type Database = {
       submissions: {
         Row: {
           created_at: string
-          fk_item_id: string | null
+          fk_item_id: string
           fk_last_judge_id: string | null
           fk_player_id: string
-          fk_team_id: string | null
+          fk_team_id: string
+          kind: Database["public"]["Enums"]["submission_kind"]
           last_modified: string | null
-          photo_path: string | null
+          media_path: string | null
+          rejection_reason: string | null
+          revision: string
           submission_id: string
-          submission_status: Database["public"]["Enums"]["Item Status"] | null
+          submission_status: Database["public"]["Enums"]["submission_status"]
         }
         ComputedFields: never
         Insert: {
           created_at?: string
-          fk_item_id?: string | null
+          fk_item_id: string
           fk_last_judge_id?: string | null
           fk_player_id: string
-          fk_team_id?: string | null
+          fk_team_id: string
+          kind: Database["public"]["Enums"]["submission_kind"]
           last_modified?: string | null
-          photo_path?: string | null
+          media_path?: string | null
+          rejection_reason?: string | null
+          revision?: string
           submission_id?: string
-          submission_status?: Database["public"]["Enums"]["Item Status"] | null
+          submission_status?: Database["public"]["Enums"]["submission_status"]
         }
         Update: {
           created_at?: string
-          fk_item_id?: string | null
+          fk_item_id?: string
           fk_last_judge_id?: string | null
           fk_player_id?: string
-          fk_team_id?: string | null
+          fk_team_id?: string
+          kind?: Database["public"]["Enums"]["submission_kind"]
           last_modified?: string | null
-          photo_path?: string | null
+          media_path?: string | null
+          rejection_reason?: string | null
+          revision?: string
           submission_id?: string
-          submission_status?: Database["public"]["Enums"]["Item Status"] | null
+          submission_status?: Database["public"]["Enums"]["submission_status"]
         }
         Relationships: [
           {
@@ -227,11 +239,11 @@ export type Database = {
             referencedColumns: ["judge_id"]
           },
           {
-            foreignKeyName: "submissions_fk_player_id_fkey"
-            columns: ["fk_player_id"]
+            foreignKeyName: "submissions_fk_player_id_fk_team_id_fkey"
+            columns: ["fk_player_id", "fk_team_id"]
             isOneToOne: false
             referencedRelation: "players"
-            referencedColumns: ["player_id"]
+            referencedColumns: ["player_id", "fk_team_id"]
           },
           {
             foreignKeyName: "submissions_fk_team_id_fkey"
@@ -269,15 +281,23 @@ export type Database = {
       [_ in never]: never
     }
     Functions: {
+      check_off_team_item: {
+        Args: { p_expected_revision?: string; p_item_id: string }
+        Returns: {
+          previous_kind: Database["public"]["Enums"]["submission_kind"]
+          previous_path: string
+        }[]
+      }
       hunt_state: {
         Args: Record<PropertyKey, never>
         Returns: {
           active_minutes: number
+          ended_at: string
           grace_minutes: number
-          paused_at: string | null
+          paused_at: string
           paused_ms: number
           server_now: string
-          started_at: string | null
+          started_at: string
           strategy_minutes: number
         }[]
       }
@@ -293,35 +313,24 @@ export type Database = {
       }
       judge_login: { Args: { p_pin: string }; Returns: boolean }
       my_team_id: { Args: Record<PropertyKey, never>; Returns: string }
-      check_off_team_item: {
-        Args: {
-          p_item_id: string
-          p_player_id: string
-          p_team_id: string
-        }
-        Returns: string
-      }
-      receive_irl_items: {
-        Args: { p_item_ids: string[]; p_team_id: string }
-        Returns: { inserted: boolean; item_id: string }[]
-      }
-      unreceive_irl_item: {
-        Args: { p_item_id: string; p_team_id: string }
-        Returns: boolean
-      }
       replace_team_photo: {
         Args: {
+          p_expected_revision?: string
+          p_expected_started_at: string
           p_item_id: string
-          p_photo_path: string
-          p_player_id: string
-          p_team_id: string
+          p_kind: Database["public"]["Enums"]["submission_kind"]
+          p_media_path: string
         }
-        Returns: string
+        Returns: {
+          previous_kind: Database["public"]["Enums"]["submission_kind"]
+          previous_path: string
+        }[]
       }
     }
     Enums: {
-      "Item Status": "Not Started" | "Submitted" | "Approved" | "Rejected"
       item_type: "IRL" | "Photo" | "Video" | "Any"
+      submission_kind: "photo" | "video" | "checkoff"
+      submission_status: "Submitted" | "Approved" | "Rejected"
     }
     CompositeTypes: {
       [_ in never]: never
@@ -449,8 +458,9 @@ export type CompositeTypes<
 export const Constants = {
   public: {
     Enums: {
-      "Item Status": ["Not Started", "Submitted", "Approved", "Rejected"],
       item_type: ["IRL", "Photo", "Video", "Any"],
+      submission_kind: ["photo", "video", "checkoff"],
+      submission_status: ["Submitted", "Approved", "Rejected"],
     },
   },
 } as const

@@ -1,70 +1,62 @@
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SUBMISSIONS_CLOSED } from './hunt-clock'
+import type { UploadTarget } from './hunt/save-submission'
 import {
   ITEM_TYPE,
   STATUS,
-  addScorePoints,
   allowsCheckoff,
   allowsPhoto,
   allowsVideo,
-  anySelectionWouldOverwrite,
   countsForScore,
-  emptyScoreBuckets,
-  irlAwaitingCount,
-  mediaKind,
-  rowsForViewer,
   scoreTeam,
-  type ScoreInputItem,
-  type ScoreInputReceipt,
-  type ScoreInputSub,
 } from './types'
 import {
-  ALREADY_RECEIVED,
   CONFLICT_ACCEPTED,
   CONFLICT_CHANGED,
   CONFLICT_DELETED,
   CONFLICT_REJECTED,
   CONFLICT_REPLACED,
   CONNECTION_UNSURE,
-  IRL_USE_RECEIVE,
   JUDGES_ONLY,
   MAX_PHOTO_BYTES,
-  MAX_VIDEO_BYTES,
-  NOTHING_RECEIVED,
   PERMISSION_ERR,
   PHOTO_ACCEPTED,
-  RECEIVE_ERR,
-  SOME_ALREADY_RECEIVED,
-  UNRECEIVE_ERR,
   checkOffTeamItem,
   claimAction,
   createLoadGate,
   deleteTeamPhoto,
   photoSizeError,
-  receiptsUnavailable,
-  receiveIrlItems,
-  unreceiveIrlItem,
-  reviewAllowed,
   reviewSubmission,
   saveTeamPhoto,
   saveTeamVideo,
   shrink,
-  storageBucketForPath,
+  submissionError,
+  type BusyKind,
+  type Hunt,
+  useHunt,
   videoSizeError,
   videoTypeError,
   withItemBusy,
 } from './use-hunt'
 
 const TOO_LARGE = 'That photo is too large. Choose one under 15 MB.'
-const LOOKUP_ERR = 'Couldn’t check the current photo, so it was left unchanged. Try again.'
+const LOOKUP_ERR = 'Couldn’t check the current submission. Try again.'
 const UPLOAD_ERR = 'Couldn’t save that photo. Try again.'
 const UNREADABLE = 'That file isn’t a photo this phone can read'
-const OLD_FILE_ERR = 'Your new photo is saved, but the previous file could not be removed.'
-const DELETE_ERR = 'Couldn’t delete that photo. Try again.'
-const STORED_FILE_ERR = 'The photo was removed from the hunt, but the file is still stored.'
-const PHOTOS_ERR = 'Couldn’t load photos. Check your connection and try again.'
+const OLD_FILE_ERR =
+  'Your submission is saved, but the previous file could not be removed.'
+const DELETE_ERR = 'Couldn’t delete that submission. Try again.'
+const STORED_FILE_ERR =
+  'The submission was removed from the hunt, but the file is still stored.'
+const SUBMISSIONS_ERR =
+  'Couldn’t load submissions. Check your connection and try again.'
 
 const file = new File([new Uint8Array([1, 2, 3])], 'tiny.jpg', { type: 'image/jpeg' })
+const video = new File([new Uint8Array([1, 2, 3])], 'clip.mp4', { type: 'video/mp4' })
+
+vi.mock('./supabase', () => ({ sb: {} }))
 
 beforeEach(() => {
   vi.spyOn(console, 'error').mockImplementation(() => {})
@@ -73,6 +65,29 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
+})
+
+describe('useHunt', () => {
+  function initialHunt() {
+    let hunt!: Hunt
+    function Probe() {
+      hunt = useHunt()
+      return null
+    }
+    renderToStaticMarkup(createElement(Probe))
+    return hunt
+  }
+
+  it('exposes the waiting clock and sign-in actions before a session loads', () => {
+    const action = expect.any(Function)
+    expect(initialHunt()).toEqual({
+      screen: 'loading',
+      session: null,
+      auth: { join: action, leave: action, judgeLogin: action },
+      clock: expect.objectContaining({ ready: false, phase: 'waiting', open: false }),
+      notifications: { error: '', setError: action },
+    })
+  })
 })
 
 describe('photo size', () => {
@@ -146,47 +161,109 @@ describe('shrink', () => {
 })
 
 describe('withItemBusy', () => {
-  it('clears the busy flag when the operation returns an error', async () => {
-    let busy: Record<string, 'upload' | 'delete' | 'checkoff'> = {}
+  it('allows checking off another item while a photo upload remains guarded', async () => {
+    const ids = new Set<string>()
+    let busy: Record<string, BusyKind> = {}
     const setBusy: Parameters<typeof withItemBusy>[0] = (update) => { busy = update(busy) }
-    const result = await withItemBusy(setBusy, 'item-1', 'upload', async () => UPLOAD_ERR)
+    let finish!: () => void
+    const upload = withItemBusy(setBusy, ids, 'a', 'photo', () => new Promise(resolve => {
+      finish = () => resolve(null)
+    }))
+    const checkOff = vi.fn(async () => null)
+    expect(await withItemBusy(setBusy, ids, 'b', 'checkoff', checkOff)).toBeNull()
+    expect(busy).toEqual({ a: 'photo' })
+    expect(await withItemBusy(setBusy, ids, 'a', 'checkoff', checkOff)).toBeTruthy()
+    expect(checkOff).toHaveBeenCalledTimes(1)
+    finish()
+    await upload
+    expect(busy).toEqual({})
+  })
+
+  it('blocks a second action on the same item until the first finishes', async () => {
+    const ids = new Set<string>()
+    const setBusy = vi.fn()
+    const save = vi.fn(async () => null)
+    const first = withItemBusy(setBusy, ids, 'item-1', 'photo', save)
+    expect(await withItemBusy(setBusy, ids, 'item-1', 'checkoff', save)).toBeTruthy()
+    expect(save).toHaveBeenCalledTimes(1)
+    await first
+    expect(await withItemBusy(setBusy, ids, 'item-1', 'delete', save)).toBeNull()
+    expect(save).toHaveBeenCalledTimes(2)
+  })
+
+  it('clears the busy flag when the operation returns an error', async () => {
+    let busy: Record<string, BusyKind> = {}
+    const setBusy: Parameters<typeof withItemBusy>[0] = (update) => { busy = update(busy) }
+    const result = await withItemBusy(setBusy, new Set(), 'item-1', 'photo', async () => UPLOAD_ERR)
     expect(result).toBe(UPLOAD_ERR)
     expect(busy).toEqual({})
   })
 
   it('clears the busy flag when the operation throws', async () => {
-    let busy: Record<string, 'upload' | 'delete' | 'checkoff'> = {}
+    let busy: Record<string, BusyKind> = {}
     const setBusy: Parameters<typeof withItemBusy>[0] = (update) => { busy = update(busy) }
-    await expect(withItemBusy(setBusy, 'item-1', 'delete', async () => {
+    await expect(withItemBusy(setBusy, new Set(), 'item-1', 'delete', async () => {
       throw new Error('network down')
     })).rejects.toThrow('network down')
     expect(busy).toEqual({})
   })
 })
 
-function photoInput(over: Partial<Parameters<typeof saveTeamPhoto>[0]> = {}) {
+describe('submission revisions', () => {
+  const row = { revision: 'shown', submission_status: STATUS.rejected }
+  const changed = 'This submission changed. Please try again.'
+
+  it('creates only when the team has no entry', () => {
+    expect(submissionError(null)).toBeNull()
+    expect(submissionError(row)).toBe(changed)
+  })
+
+  it('replaces only the entry the player saw', () => {
+    expect(submissionError(row, 'shown')).toBeNull()
+    expect(submissionError(row, 'earlier')).toBe(changed)
+    expect(submissionError(null, 'shown')).toBe(changed)
+  })
+
+  it('protects an accepted entry even with the matching revision', () => {
+    const accepted = { ...row, submission_status: STATUS.accepted }
+    expect(submissionError(accepted, 'shown')).toBe(PHOTO_ACCEPTED)
+  })
+})
+
+const oldPhoto = {
+  kind: 'photo', media_path: 'team-1/old.jpg',
+  submission_status: STATUS.submitted, revision: 'old',
+} as const
+const oldVideo = {
+  ...oldPhoto, kind: 'video', media_path: 'team-1/old.mov',
+} as const
+
+function submissionInput(
+  over: Partial<UploadTarget> = {},
+  before: typeof oldPhoto | typeof oldVideo | null = oldPhoto,
+) {
   const calls: string[] = []
   const notices: string[] = []
-  const input: Parameters<typeof saveTeamPhoto>[0] = {
-    file,
-    itemId: 'item-1',
-    teamId: 'team-1',
-    playerId: 'player-1',
+  const input: UploadTarget = {
+    expectedRevision: before?.revision,
     lookup: async () => {
       calls.push('lookup')
-      return over.lookup ? over.lookup() : { error: null, photoPath: 'team-1/old.jpg' }
+      return over.lookup?.() ?? { error: null, current: before }
     },
-    uploadNew: async (path, blob) => {
-      calls.push(`upload:${path}`)
-      return over.uploadNew ? over.uploadNew(path, blob) : { error: null }
+    uploadNew: async (kind, ext, blob) => {
+      calls.push(`upload:${ext}`)
+      return over.uploadNew?.(kind, ext, blob)
+        ?? { error: null, path: `team-1/new.${ext}` }
     },
-    saveRow: async (row) => {
-      calls.push('save')
-      return over.saveRow ? over.saveRow(row) : { error: null, previousPath: 'team-1/old.jpg' }
+    saveRow: async (entry) => {
+      calls.push(`save:${entry.path}`)
+      return over.saveRow?.(entry) ?? {
+        error: null, previous: before ?? undefined,
+      }
     },
-    removeFile: async (path) => {
+    removeFile: async (path, kind) => {
       calls.push(`remove:${path}`)
-      return over.removeFile ? over.removeFile(path) : { error: null }
+      return over.removeFile?.(path, kind) ?? { error: null }
     },
     refresh: async () => {
       calls.push('refresh')
@@ -197,111 +274,159 @@ function photoInput(over: Partial<Parameters<typeof saveTeamPhoto>[0]> = {}) {
   return { input, calls, notices }
 }
 
-describe('saveTeamPhoto', () => {
-  beforeEach(() => {
-    vi.stubGlobal('createImageBitmap', async () => ({ width: 10, height: 10, close: vi.fn() }))
-    vi.stubGlobal('document', {
-      createElement: () => ({
-        width: 0,
-        height: 0,
-        getContext: () => ({ drawImage: vi.fn() }),
-        toBlob: (cb: (b: Blob | null) => void) => cb(new Blob(['jpeg'])),
-      }),
-    })
+function stubPhotoEncoder() {
+  vi.stubGlobal('createImageBitmap', async () => ({ width: 10, height: 10, close: vi.fn() }))
+  vi.stubGlobal('document', {
+    createElement: () => ({
+      width: 0,
+      height: 0,
+      getContext: () => ({ drawImage: vi.fn() }),
+      toBlob: (cb: (b: Blob | null) => void) => cb(new Blob(['jpeg'])),
+    }),
   })
+}
+
+describe('saveTeamPhoto preflight', () => {
+  beforeEach(stubPhotoEncoder)
 
   it('stops before upload when the previous photo cannot be looked up', async () => {
-    const { input, calls } = photoInput({
-      lookup: async () => ({ error: { message: 'permission denied for table submissions' }, photoPath: null }),
+    const { input, calls } = submissionInput({
+      lookup: async () => ({
+        error: { message: 'permission denied for table submissions' },
+        current: null,
+      }),
     })
-    expect(await saveTeamPhoto(input)).toBe(LOOKUP_ERR)
+    expect(await saveTeamPhoto(input, file)).toBe(LOOKUP_ERR)
     expect(calls).toEqual(['lookup'])
   })
 
   it('stops before upload when the current photo was already accepted', async () => {
-    const { input, calls } = photoInput({
-      lookup: async () => ({ error: { code: '23514', message: PHOTO_ACCEPTED }, photoPath: 'team-1/old.jpg' }),
+    const { input, calls } = submissionInput({
+      lookup: async () => ({
+        error: null,
+        current: { ...oldPhoto, submission_status: STATUS.accepted },
+      }),
     })
-    expect(await saveTeamPhoto(input)).toBe(PHOTO_ACCEPTED)
-    expect(calls).toEqual(['lookup'])
+    expect(await saveTeamPhoto(input, file)).toBe(PHOTO_ACCEPTED)
+    expect(calls).toEqual(['lookup', 'refresh'])
   })
 
+  it('returns a friendly message when the file is not a readable photo', async () => {
+    vi.stubGlobal('createImageBitmap', async () => { throw new Error('bad image') })
+    const { input, calls } = submissionInput()
+    expect(await saveTeamPhoto(input, file)).toBe(UNREADABLE)
+    expect(calls).toEqual(['lookup'])
+  })
+})
+
+describe('saveTeamPhoto', () => {
+  beforeEach(stubPhotoEncoder)
+
   it('removes only the new file when the submission window is closed', async () => {
-    const { input, calls } = photoInput({
+    const { input, calls } = submissionInput({
       saveRow: async () => ({ error: { code: '23514', message: SUBMISSIONS_CLOSED } }),
     })
-    expect(await saveTeamPhoto(input)).toBe(SUBMISSIONS_CLOSED)
-    expect(calls.some((c) => c.startsWith('remove:team-1/item-1-'))).toBe(true)
-    expect(calls.some((c) => c === 'remove:team-1/old.jpg')).toBe(false)
+    expect(await saveTeamPhoto(input, file)).toBe(SUBMISSIONS_CLOSED)
+    expect(calls).toContain('remove:team-1/new.jpg')
+    expect(calls).not.toContain('remove:team-1/old.jpg')
   })
 
   it('does not delete the previous file when the database update fails', async () => {
-    const { input, calls, notices } = photoInput({
+    const { input, calls, notices } = submissionInput({
       saveRow: async () => ({ error: { code: '23505', message: 'duplicate key' } }),
     })
-    expect(await saveTeamPhoto(input)).toBe(UPLOAD_ERR)
-    expect(calls[0]).toBe('lookup')
-    expect(calls[1]).toMatch(/^upload:team-1\/item-1-/)
-    expect(calls[2]).toBe('save')
-    expect(calls[3]).toBe('lookup')
-    expect(calls[4]).toMatch(/^remove:team-1\/item-1-/)
-    expect(calls.some((c) => c === 'remove:team-1/old.jpg')).toBe(false)
+    expect(await saveTeamPhoto(input, file)).toBe(UPLOAD_ERR)
+    expect(calls).toEqual(['lookup', 'upload:jpg', 'save:team-1/new.jpg', 'lookup', 'remove:team-1/new.jpg'])
     expect(notices).toEqual([])
   })
 
   it('keeps a saved replacement when removing the previous file fails', async () => {
-    const { input, calls, notices } = photoInput({
+    const { input, calls, notices } = submissionInput({
       removeFile: async (path) => ({ error: path.endsWith('old.jpg') ? { message: 'storage down' } : null }),
     })
-    expect(await saveTeamPhoto(input)).toBeNull()
-    const removeAt = calls.findIndex((c) => c.startsWith('remove:'))
-    expect(calls.indexOf('save')).toBeLessThan(removeAt)
-    expect(calls.indexOf('refresh')).toBeLessThan(removeAt)
-    expect(calls[removeAt]).toBe('remove:team-1/old.jpg')
+    expect(await saveTeamPhoto(input, file)).toBeNull()
+    expect(calls).toEqual(['lookup', 'upload:jpg', 'save:team-1/new.jpg', 'refresh', 'remove:team-1/old.jpg'])
     expect(notices).toEqual([OLD_FILE_ERR])
   })
 
   it('keeps a saved replacement when removing the previous file throws', async () => {
-    const { input, notices } = photoInput({
+    const { input, notices } = submissionInput({
       removeFile: async (path) => {
         if (path.endsWith('old.jpg')) throw new Error('storage timeout')
         return { error: null }
       },
     })
-    expect(await saveTeamPhoto(input)).toBeNull()
+    expect(await saveTeamPhoto(input, file)).toBeNull()
     expect(notices).toEqual([OLD_FILE_ERR])
   })
 
   it('returns a friendly message when storage upload returns an error', async () => {
-    const { input, calls } = photoInput({
-      uploadNew: async () => ({ error: { message: 'bucket not found' } }),
+    const { input, calls } = submissionInput({
+      uploadNew: async () => ({ error: { message: 'bucket not found' }, path: 'team-1/new.jpg' }),
     })
-    expect(await saveTeamPhoto(input)).toBe(UPLOAD_ERR)
-    expect(calls.some((c) => c === 'save' || c.startsWith('remove:'))).toBe(false)
+    expect(await saveTeamPhoto(input, file)).toBe(UPLOAD_ERR)
+    expect(calls).toEqual(['lookup', 'upload:jpg'])
   })
 
-  it('returns a friendly message and removes the new file when saving throws', async () => {
-    const { input, calls } = photoInput({
-      saveRow: async () => { throw new Error('connection reset') },
+  it('keeps the upload if a timeout read precedes a late commit', async () => {
+    const stored = new Set<string>()
+    let commit!: () => void
+    let current: string = oldPhoto.media_path
+    const { input, calls } = submissionInput({
+      uploadNew: async () => {
+        const path = 'team-1/new.jpg'
+        stored.add(path)
+        return { error: null, path }
+      },
+      saveRow: async entry => {
+        if (entry.kind === 'checkoff') throw Error('Expected a file')
+        commit = () => { current = entry.path }
+        throw Error('request timeout')
+      },
+      lookup: async () => ({
+        error: null, current: { ...oldPhoto, media_path: current },
+      }),
+      removeFile: async path => {
+        stored.delete(path)
+        return { error: null }
+      },
     })
-    expect(await saveTeamPhoto(input)).toBe(UPLOAD_ERR)
-    expect(calls.some((c) => c.startsWith('remove:team-1/item-1-'))).toBe(true)
-    expect(calls.some((c) => c === 'remove:team-1/old.jpg')).toBe(false)
+    const result = await saveTeamPhoto(input, file)
+    commit()
+    expect(stored.has(current)).toBe(true)
+    expect(result).toBe(CONNECTION_UNSURE)
+    expect(calls).toEqual([
+      'lookup', 'upload:jpg', 'save:team-1/new.jpg', 'lookup', 'refresh',
+    ])
   })
 
-  it('returns a friendly message when the file is not a readable photo', async () => {
-    vi.stubGlobal('createImageBitmap', async () => { throw new Error('bad image') })
-    const { input, calls } = photoInput()
-    expect(await saveTeamPhoto(input)).toBe(UNREADABLE)
-    expect(calls).toEqual(['lookup'])
+  it('reports a definite permission rejection and removes the upload', async () => {
+    const { input } = submissionInput({
+      saveRow: async () => ({ error: { code: '42501' } }),
+    })
+    const remove = vi.spyOn(input, 'removeFile')
+    expect(await saveTeamPhoto(input, file)).toBe(PERMISSION_ERR)
+    expect(remove).toHaveBeenCalledExactlyOnceWith('team-1/new.jpg', 'photo')
   })
+
+  it.each(['EPIPE', '08007', '40003'])(
+    'keeps the upload when %s leaves the write uncertain', async code => {
+      const { input, calls } = submissionInput({
+        saveRow: async () => ({ error: { code } }),
+      })
+      expect(await saveTeamPhoto(input, file)).toBe(CONNECTION_UNSURE)
+      expect(calls).toEqual([
+        'lookup', 'upload:jpg', 'save:team-1/new.jpg', 'lookup', 'refresh',
+      ])
+    },
+  )
 
   it('still reports success when the refresh after save throws', async () => {
-    const { input, notices } = photoInput({
+    const { input, notices } = submissionInput({
       refresh: async () => { throw new Error('refresh failed') },
     })
-    expect(await saveTeamPhoto(input)).toBeNull()
-    expect(notices).toContain(PHOTOS_ERR)
+    expect(await saveTeamPhoto(input, file)).toBeNull()
+    expect(notices).toContain(SUBMISSIONS_ERR)
   })
 })
 
@@ -309,8 +434,7 @@ describe('deleteTeamPhoto', () => {
   function deletion(over: Partial<Parameters<typeof deleteTeamPhoto>[0]> = {}) {
     const calls: string[] = []
     const input: Parameters<typeof deleteTeamPhoto>[0] = {
-      submissionId: 'sub-1',
-      photoPath: 'team-1/old.jpg',
+      submission: oldPhoto,
       deleteRow: async () => {
         calls.push('delete-row')
         return over.deleteRow ? over.deleteRow() : { error: null, deleted: true }
@@ -319,9 +443,9 @@ describe('deleteTeamPhoto', () => {
         calls.push('read')
         return over.readCurrent ? over.readCurrent() : { error: null, row: null }
       },
-      removeFile: async (path) => {
+      removeFile: async (path, kind) => {
         calls.push(`remove:${path}`)
-        return over.removeFile ? over.removeFile(path) : { error: null }
+        return over.removeFile?.(path, kind) ?? { error: null }
       },
       refresh: async () => { calls.push('refresh') },
       notify: () => {},
@@ -383,7 +507,9 @@ describe('deleteTeamPhoto', () => {
   it('leaves a replacement in place when a stale delete matches nothing', async () => {
     const { input, calls } = deletion({
       deleteRow: async () => ({ error: null, deleted: false }),
-      readCurrent: async () => ({ error: null, row: { photo_path: 'team-1/new.jpg' } }),
+      readCurrent: async () => ({
+        error: null, row: { media_path: 'team-1/new.jpg', revision: 'new' },
+      }),
     })
     expect(await deleteTeamPhoto(input)).toBe(CONFLICT_REPLACED)
     expect(calls).toEqual(['delete-row', 'read', 'refresh'])
@@ -391,140 +517,174 @@ describe('deleteTeamPhoto', () => {
 })
 
 describe('concurrent photo saves', () => {
-  beforeEach(() => {
-    vi.stubGlobal('createImageBitmap', async () => ({ width: 10, height: 10, close: vi.fn() }))
-    vi.stubGlobal('document', {
-      createElement: () => ({
-        width: 0,
-        height: 0,
-        getContext: () => ({ drawImage: vi.fn() }),
-        toBlob: (cb: (b: Blob | null) => void) => cb(new Blob(['jpeg'])),
+  beforeEach(stubPhotoEncoder)
+
+  it('leaves storage alone when the save replaced no file', async () => {
+    const { input, calls } = submissionInput({
+      saveRow: async () => ({ error: null }),
+    })
+    expect(await saveTeamPhoto(input, file)).toBeNull()
+    expect(calls).toEqual([
+      'lookup', 'upload:jpg', 'save:team-1/new.jpg', 'refresh',
+    ])
+  })
+
+  it('cleans up only the old file on a confirmed timeout', async () => {
+    let current: string | null = oldPhoto.media_path
+    const { input, calls } = submissionInput({
+      saveRow: async ({ path }) => {
+        current = path
+        throw new Error('request timeout')
+      },
+      lookup: async () => ({
+        error: null,
+        current: {
+          ...oldPhoto, media_path: current,
+          revision: current === oldPhoto.media_path ? 'old' : 'new',
+        },
       }),
     })
+    expect(await saveTeamPhoto(input, file)).toBeNull()
+    expect(calls).toEqual([
+      'lookup', 'upload:jpg', 'save:team-1/new.jpg', 'lookup', 'refresh',
+      'remove:team-1/old.jpg',
+    ])
   })
 
-  it('keeps the new file when a timeout happens after the row was saved', async () => {
-    let uploaded = ''
-    const { input, calls } = photoInput({
-      uploadNew: async (path) => {
-        uploaded = path
-        return { error: null }
-      },
-      saveRow: async () => { throw new Error('request timeout') },
-      lookup: async () => ({ error: null, photoPath: uploaded || 'team-1/old.jpg' }),
+  it('cleans up the old kind and path returned by the save', async () => {
+    const { input, calls } = submissionInput({
+      lookup: async () => ({
+        error: null, current: { ...oldPhoto, media_path: 'team-1/stale.jpg' },
+      }),
+      saveRow: async () => ({
+        error: null,
+        previous: { kind: 'video', media_path: 'team-1/current.mov' },
+      }),
     })
-    expect(await saveTeamPhoto(input)).toBeNull()
-    expect(calls.some((c) => c.startsWith('remove:'))).toBe(false)
-    expect(calls).toContain('refresh')
-  })
-
-  it('deletes the previous path returned by the save, not an older lookup', async () => {
-    const { input, calls } = photoInput({
-      lookup: async () => ({ error: null, photoPath: 'team-1/stale.jpg' }),
-      saveRow: async () => ({ error: null, previousPath: 'team-1/current.jpg' }),
-    })
-    expect(await saveTeamPhoto(input)).toBeNull()
-    expect(calls).toContain('remove:team-1/current.jpg')
+    const remove = vi.spyOn(input, 'removeFile')
+    expect(await saveTeamPhoto(input, file)).toBeNull()
+    expect(remove).toHaveBeenCalledExactlyOnceWith(
+      'team-1/current.mov', 'video',
+    )
     expect(calls).not.toContain('remove:team-1/stale.jpg')
   })
 
   it('preserves the new file when a rejected save cannot be checked', async () => {
     let lookups = 0
-    const { input, calls } = photoInput({
+    const { input, calls } = submissionInput({
       saveRow: async () => ({ error: { code: '23505', message: 'duplicate key' } }),
       lookup: async () => {
         lookups += 1
-        if (lookups === 1) return { error: null, photoPath: 'team-1/old.jpg' }
-        return { error: { code: '57014', message: 'timeout' }, photoPath: null }
+        if (lookups === 1) return { error: null, current: oldPhoto }
+        return { error: { code: '57014', message: 'timeout' }, current: null }
       },
     })
-    expect(await saveTeamPhoto(input)).toBe(UPLOAD_ERR)
+    expect(await saveTeamPhoto(input, file)).toBe(UPLOAD_ERR)
     expect(calls.some((c) => c.startsWith('remove:'))).toBe(false)
   })
 
   it('preserves the new file when the check after a timeout fails', async () => {
     let lookups = 0
-    const { input, calls } = photoInput({
+    const { input, calls } = submissionInput({
       saveRow: async () => { throw new Error('request timeout') },
       lookup: async () => {
         lookups += 1
-        if (lookups === 1) return { error: null, photoPath: 'team-1/old.jpg' }
-        return { error: { message: 'network down' }, photoPath: null }
+        if (lookups === 1) return { error: null, current: oldPhoto }
+        return { error: { message: 'network down' }, current: null }
       },
     })
-    expect(await saveTeamPhoto(input)).toBe(CONNECTION_UNSURE)
-    expect(calls.some((c) => c.startsWith('remove:'))).toBe(false)
+    expect(await saveTeamPhoto(input, file)).toBe(CONNECTION_UNSURE)
+    expect(calls).toEqual([
+      'lookup', 'upload:jpg', 'save:team-1/new.jpg', 'lookup', 'refresh',
+    ])
   })
 
-  it('removes only the losing file when another replacement wins', async () => {
+  it('keeps both files when a timeout read sees another replacement', async () => {
     let lookups = 0
-    const { input, calls } = photoInput({
-      saveRow: async () => { throw new Error('request timeout') },
+    const { input, calls } = submissionInput({
+      saveRow: async () => ({ error: { code: '', message: 'timeout' } }),
       lookup: async () => {
         lookups += 1
-        return { error: null, photoPath: lookups === 1 ? 'team-1/old.jpg' : 'team-1/item-1-other.jpg' }
+        if (lookups === 1) return { error: null, current: oldPhoto }
+        return {
+          error: null,
+          current: {
+            ...oldPhoto, media_path: 'team-1/other.jpg', revision: 'another',
+          },
+        }
       },
     })
-    expect(await saveTeamPhoto(input)).toBe(UPLOAD_ERR)
-    expect(calls.some((c) => c.startsWith('remove:team-1/item-1-') && !c.endsWith('other.jpg'))).toBe(true)
-    expect(calls).not.toContain('remove:team-1/old.jpg')
-    expect(calls).not.toContain('remove:team-1/item-1-other.jpg')
+    expect(await saveTeamPhoto(input, file)).toBe(CONNECTION_UNSURE)
+    expect(calls).toEqual([
+      'lookup', 'upload:jpg', 'save:team-1/new.jpg', 'lookup', 'refresh',
+    ])
   })
 })
 
 describe('concurrent reviews', () => {
   const photo = {
     submission_id: 'sub-1',
-    photo_path: 'team-1/old.jpg',
+    ...oldPhoto,
     submission_status: STATUS.submitted,
+    rejection_reason: null,
+    fk_last_judge_id: null,
   }
 
-  function attempt(over: Partial<Parameters<typeof reviewSubmission>[0]> = {}) {
+  type Review = Parameters<typeof reviewSubmission>[0]
+
+  function attempt({
+    judgeId = 'judge-1',
+    submission = photo,
+    nextStatus = STATUS.rejected,
+    nextReason = null,
+    update,
+    readCurrent,
+  }: Partial<Review> = {}) {
     const calls: string[] = []
-    const input: Parameters<typeof reviewSubmission>[0] = {
-      judgeId: 'judgeId' in over ? (over.judgeId ?? null) : 'judge-1',
-      expectedPath: over.expectedPath === undefined ? photo.photo_path : over.expectedPath,
-      nextStatus: over.nextStatus ?? STATUS.accepted,
+    const input: Review = {
+      judgeId,
+      submission,
+      nextStatus,
+      nextReason,
       update: async () => {
         calls.push('update')
-        return over.update ? over.update() : { error: null, updated: true }
+        return update ? update() : { error: null, updated: true }
       },
       readCurrent: async () => {
         calls.push('read')
-        return over.readCurrent ? over.readCurrent() : { error: null, row: photo }
+        return readCurrent ? readCurrent() : { error: null, row: photo }
       },
       refresh: async () => { calls.push('refresh') },
     }
     return { input, calls }
   }
 
-  it('lets the first judge approve and tells the second the photo was accepted', async () => {
+  it('lets the first judge reject and tells the second the photo was rejected', async () => {
     const winner = attempt()
     expect(await reviewSubmission(winner.input)).toBeNull()
     expect(winner.calls).toEqual(['update', 'refresh'])
 
     const loser = attempt({
       judgeId: 'judge-2',
-      nextStatus: STATUS.rejected,
       update: async () => ({ error: null, updated: false }),
       readCurrent: async () => ({
         error: null,
-        row: { photo_path: photo.photo_path, submission_status: STATUS.accepted },
+        row: { ...photo, submission_status: STATUS.rejected, fk_last_judge_id: 'judge-1', revision: 'rejected' },
       }),
     })
-    expect(await reviewSubmission(loser.input)).toBe(CONFLICT_ACCEPTED)
+    expect(await reviewSubmission(loser.input)).toBe(CONFLICT_REJECTED)
     expect(loser.calls).toContain('refresh')
   })
 
-  it('tells a judge who approves after a rejection', async () => {
+  it('reports a conflict when the current row has a legacy Approved status', async () => {
     const { input } = attempt({
       update: async () => ({ error: null, updated: false }),
       readCurrent: async () => ({
         error: null,
-        row: { photo_path: photo.photo_path, submission_status: STATUS.rejected },
+        row: { ...photo, submission_status: STATUS.accepted, revision: 'approved' },
       }),
     })
-    expect(await reviewSubmission(input)).toBe(CONFLICT_REJECTED)
+    expect(await reviewSubmission(input)).toBe(CONFLICT_ACCEPTED)
   })
 
   it('does not apply a decision to a photo that was replaced', async () => {
@@ -532,7 +692,7 @@ describe('concurrent reviews', () => {
       update: async () => ({ error: null, updated: false }),
       readCurrent: async () => ({
         error: null,
-        row: { photo_path: 'team-1/new.jpg', submission_status: STATUS.submitted },
+        row: { ...photo, media_path: 'team-1/new.jpg', revision: 'new' },
       }),
     })
     expect(await reviewSubmission(input)).toBe(CONFLICT_REPLACED)
@@ -547,17 +707,88 @@ describe('concurrent reviews', () => {
     expect(await reviewSubmission(input)).toBe(CONFLICT_CHANGED)
   })
 
-  it('checks the row after a timeout instead of deciding again', async () => {
+  it.each([
+    ['Wrong leaf', 'Too blurry'],
+    ['Wrong leaf', null],
+    [null, 'Too blurry'],
+  ])('reports a competing rejection after a timeout if %s was saved instead of %s', async (saved, nextReason) => {
     const { input, calls } = attempt({
-      update: async () => { throw new Error('request timeout') },
+      nextReason,
+      update: async () => ({ error: { code: '08007' }, updated: false }),
       readCurrent: async () => ({
         error: null,
-        row: { photo_path: photo.photo_path, submission_status: STATUS.accepted },
+        row: {
+          ...photo, submission_status: STATUS.rejected, revision: 'rejected',
+          rejection_reason: saved, fk_last_judge_id: 'judge-1',
+        },
+      }),
+    })
+    expect(await reviewSubmission(input)).toBe(CONFLICT_REJECTED)
+    expect(calls).toEqual(['update', 'read', 'refresh'])
+  })
+
+  it('reports another judge’s identical rejection as a conflict after a timeout', async () => {
+    const { input, calls } = attempt({
+      nextReason: 'Wrong leaf',
+      update: async () => { throw new Error('timeout') },
+      readCurrent: async () => ({
+        error: null,
+        row: {
+          ...photo, submission_status: STATUS.rejected, revision: 'rejected',
+          rejection_reason: 'Wrong leaf', fk_last_judge_id: 'judge-2',
+        },
+      }),
+    })
+    expect(await reviewSubmission(input)).toBe(CONFLICT_REJECTED)
+    expect(calls).toEqual(['update', 'read', 'refresh'])
+  })
+
+  it('distinguishes a player’s resubmitted checkoff from a timed out undo', async () => {
+    const checkoff = { ...photo, kind: 'checkoff', media_path: null }
+    const { input, calls } = attempt({
+      submission: { ...checkoff, submission_status: STATUS.rejected, fk_last_judge_id: 'judge-1' },
+      nextStatus: STATUS.submitted,
+      update: async () => { throw new Error('timeout') },
+      readCurrent: async () => ({ error: null, row: { ...checkoff, revision: 'resubmitted' } }),
+    })
+    expect(await reviewSubmission(input)).toBe(CONFLICT_CHANGED)
+    expect(calls).toEqual(['update', 'read', 'refresh'])
+  })
+
+  it('confirms the same judge’s undo by reading Submitted after a timeout', async () => {
+    const { input, calls } = attempt({
+      submission: {
+        ...photo, submission_status: STATUS.rejected, rejection_reason: 'Wrong leaf', fk_last_judge_id: 'judge-2',
+      },
+      nextStatus: STATUS.submitted,
+      update: async () => { throw new Error('request timeout') },
+      readCurrent: async () => ({
+        error: null, row: { ...photo, revision: 'restored', fk_last_judge_id: 'judge-1' },
       }),
     })
     expect(await reviewSubmission(input)).toBeNull()
     expect(calls.filter((c) => c === 'update')).toEqual(['update'])
     expect(calls).toContain('refresh')
+  })
+
+  it('reports a newer rejection after an undo times out', async () => {
+    const rejected = { ...photo, submission_status: STATUS.rejected }
+    const { input } = attempt({
+      submission: rejected,
+      nextStatus: STATUS.submitted,
+      update: async () => { throw new Error('timeout') },
+      readCurrent: async () => ({ error: null, row: { ...rejected, revision: 'new' } }),
+    })
+    expect(await reviewSubmission(input)).toBe(CONFLICT_REJECTED)
+  })
+
+  it('distinguishes a deleted checkoff from a saved review', async () => {
+    const { input } = attempt({
+      submission: { ...photo, media_path: null },
+      update: async () => { throw new Error('timeout') },
+      readCurrent: async () => ({ error: null, row: null }),
+    })
+    expect(await reviewSubmission(input)).toBe(CONFLICT_DELETED)
   })
 
   it('says the connection dropped when a timeout cannot be checked', async () => {
@@ -584,7 +815,7 @@ describe('concurrent reviews', () => {
   })
 })
 
-describe('photo reloads', () => {
+describe('submission reloads', () => {
   it('drops an older reload that finishes after a newer one', () => {
     const gate = createLoadGate()
     const first = gate.start()
@@ -616,343 +847,54 @@ describe('item type helpers', () => {
     expect(allowsVideo(ITEM_TYPE.video)).toBe(true)
     expect(allowsVideo(ITEM_TYPE.photo)).toBe(false)
   })
-
-  it('warns only when an Any item switches to a different completion method', () => {
-    expect(anySelectionWouldOverwrite(ITEM_TYPE.any, undefined, 'photo')).toBe(false)
-    expect(anySelectionWouldOverwrite(ITEM_TYPE.any, { photo_path: null }, 'checkoff')).toBe(false)
-    expect(anySelectionWouldOverwrite(ITEM_TYPE.any, { photo_path: null }, 'photo')).toBe(true)
-    expect(anySelectionWouldOverwrite(ITEM_TYPE.any, { photo_path: 'team/item.jpg' }, 'video')).toBe(true)
-    expect(anySelectionWouldOverwrite(ITEM_TYPE.any, { photo_path: 'team/item.jpg' }, 'photo')).toBe(false)
-    expect(anySelectionWouldOverwrite(ITEM_TYPE.any, { photo_path: 'team/item.mp4' }, 'checkoff')).toBe(true)
-    expect(anySelectionWouldOverwrite(ITEM_TYPE.photo, { photo_path: 'team/item.jpg' }, 'photo')).toBe(false)
-    expect(anySelectionWouldOverwrite(ITEM_TYPE.irl, { photo_path: null }, 'checkoff')).toBe(false)
-  })
-
-  it('infers media kind from the stored path', () => {
-    expect(mediaKind(null)).toBe('checkoff')
-    expect(mediaKind('team-1/item-1-1.jpg')).toBe('photo')
-    expect(mediaKind('team-1/item-1-1.mp4')).toBe('video')
-    expect(mediaKind('team-1/item-1-1.webm')).toBe('video')
-    expect(mediaKind('team-1/item-1-1.mov')).toBe('video')
-    expect(storageBucketForPath('team-1/a.jpg')).toBe('photos')
-    expect(storageBucketForPath('team-1/a.mp4')).toBe('videos')
-  })
 })
 
-describe('score buckets', () => {
-  it('groups points by item type and keeps Any in Any for every method', () => {
-    const buckets = emptyScoreBuckets()
-    addScorePoints(buckets, { item_type: ITEM_TYPE.irl, item_points: 3 })
-    addScorePoints(buckets, { item_type: ITEM_TYPE.photo, item_points: 5 })
-    addScorePoints(buckets, { item_type: ITEM_TYPE.video, item_points: 2 })
-    addScorePoints(buckets, { item_type: ITEM_TYPE.any, item_points: 4 })
-    addScorePoints(buckets, { item_type: ITEM_TYPE.any, item_points: 1 })
-    expect(buckets).toEqual({
-      IRL: 3,
-      Photo: 5,
-      Video: 2,
-      Any: 5,
-      total: 15,
-      n: 5,
+describe('scoreTeam', () => {
+  const coin = { item_id: 'coin', item_points: 4, item_type: ITEM_TYPE.irl }
+  const leaf = { item_id: 'leaf', item_points: 7, item_type: ITEM_TYPE.any }
+  const checkoff = {
+    fk_item_id: coin.item_id, fk_team_id: 'red', kind: 'checkoff', submission_status: STATUS.submitted,
+  } as const
+
+  it('counts IRL and Any checkoffs as soon as they are submitted', () => {
+    const subs = [checkoff, { ...checkoff, fk_item_id: leaf.item_id }]
+    expect(scoreTeam([coin, leaf], subs, 'red')).toEqual({
+      photo: 0, video: 0, checkoff: 11, total: 11, n: 2,
     })
-    expect(buckets.IRL + buckets.Photo + buckets.Video + buckets.Any).toBe(buckets.total)
   })
 
-  it('excludes rejected rows from the score', () => {
-    expect(countsForScore({ submission_status: STATUS.rejected })).toBe(false)
-    expect(countsForScore({ submission_status: STATUS.submitted })).toBe(true)
-    expect(countsForScore({ submission_status: STATUS.accepted })).toBe(true)
-  })
-})
-
-describe('IRL found and received scores', () => {
-  const items: ScoreInputItem[] = [
-    { item_id: 'irl-1', item_type: ITEM_TYPE.irl, item_points: 4 },
-    { item_id: 'irl-2', item_type: ITEM_TYPE.irl, item_points: 7 },
-    { item_id: 'photo-1', item_type: ITEM_TYPE.photo, item_points: 5 },
-    { item_id: 'video-1', item_type: ITEM_TYPE.video, item_points: 2 },
-    { item_id: 'any-1', item_type: ITEM_TYPE.any, item_points: 3 },
-  ]
-  const found: ScoreInputSub = {
-    fk_item_id: 'irl-1',
-    fk_team_id: 'team-1',
-    submission_status: STATUS.submitted,
-  }
-  const photo: ScoreInputSub = {
-    fk_item_id: 'photo-1',
-    fk_team_id: 'team-1',
-    submission_status: STATUS.submitted,
-  }
-  const video: ScoreInputSub = {
-    fk_item_id: 'video-1',
-    fk_team_id: 'team-1',
-    submission_status: STATUS.accepted,
-  }
-  const rejected: ScoreInputSub = {
-    fk_item_id: 'video-1',
-    fk_team_id: 'team-2',
-    submission_status: STATUS.rejected,
-  }
-  const anyItem: ScoreInputSub = {
-    fk_item_id: 'any-1',
-    fk_team_id: 'team-1',
-    submission_status: STATUS.submitted,
-  }
-
-  it('does not award points when a player marks an IRL item found', () => {
-    const scored = scoreTeam(items, [found, photo], [], 'team-1')
-    expect(scored.official.IRL).toBe(0)
-    expect(scored.official.Photo).toBe(5)
-    expect(scored.official.total).toBe(5)
-    expect(scored.pendingIrlPoints).toBe(4)
-    expect(scored.pendingIrlCount).toBe(1)
-    expect(irlAwaitingCount(items, [found], [], 'team-1')).toBe(1)
+  it('removes rejected points and restores them when the rejection is undone', () => {
+    const rejected = { ...checkoff, submission_status: STATUS.rejected }
+    expect(scoreTeam([coin], [rejected], 'red')).toMatchObject({ checkoff: 0, total: 0, n: 0 })
+    const restored = { ...rejected, submission_status: STATUS.submitted }
+    expect(scoreTeam([coin], [restored], 'red')).toMatchObject({ checkoff: 4, total: 4, n: 1 })
   })
 
-  it('awards IRL points only from a judge receipt, once', () => {
-    const receipt: ScoreInputReceipt = {
-      fk_item_id: 'irl-2',
-      fk_team_id: 'team-1',
-      received_at: '2026-12-18T00:00:00.000Z',
-    }
-    const duplicate: ScoreInputReceipt = { ...receipt }
-    const scored = scoreTeam(items, [found], [receipt, duplicate], 'team-1')
-    expect(scored.official.IRL).toBe(7)
-    expect(scored.pendingIrlPoints).toBe(4)
-    expect(scored.official.total).toBe(7)
+  it('counts each team and item once and ignores missing items', () => {
+    const subs = [
+      checkoff, checkoff, { ...checkoff, fk_item_id: 'missing' },
+      { ...checkoff, fk_item_id: leaf.item_id, fk_team_id: 'blue', submission_status: STATUS.accepted },
+    ]
+    expect(scoreTeam([coin, coin, leaf], subs, 'red')).toMatchObject({ total: 4, n: 1 })
+    expect(scoreTeam([coin, leaf], subs, 'blue')).toMatchObject({ total: 7, n: 1 })
   })
 
-  it('keeps a receipt when the found row is gone and does not double count', () => {
-    const scored = scoreTeam(items, [], [{
-      fk_item_id: 'irl-2',
-      fk_team_id: 'team-1',
-      received_at: '2026-12-18T00:00:00.000Z',
-    }], 'team-1')
-    expect(scored.official.IRL).toBe(7)
-    expect(scored.pendingIrlPoints).toBe(0)
-    expect(scored.official.n).toBe(1)
-  })
-
-  it('leaves photo, video, and Any scoring on submission status', () => {
-    const scored = scoreTeam(items, [photo, video, rejected, anyItem, found], [{
-      fk_item_id: 'photo-1',
-      fk_team_id: 'team-1',
-      received_at: '2026-12-18T00:00:00.000Z',
-    }], 'team-1')
-    expect(scored.official.Photo).toBe(5)
-    expect(scored.official.Video).toBe(2)
-    expect(scored.official.Any).toBe(3)
-    expect(scored.official.IRL).toBe(0)
-    expect(scored.official.total).toBe(10)
-    const other = scoreTeam(items, [rejected], [], 'team-2')
-    expect(other.official.total).toBe(0)
-    expect(other.official.Video).toBe(0)
-  })
-
-  it('keeps the previous IRL checkoff score until the receipt table exists', () => {
-    const scored = scoreTeam(items, [found], [], 'team-1', false)
-    expect(scored.official.IRL).toBe(4)
-    expect(scored.pendingIrlPoints).toBe(0)
-  })
-
-  it('adds, removes, and restores IRL points across receive, unreceive, and receive', () => {
-    const receipt: ScoreInputReceipt = {
-      fk_item_id: 'irl-2',
-      fk_team_id: 'team-1',
-      received_at: '2026-12-18T00:00:00.000Z',
-    }
-    const foundIrl2: ScoreInputSub = {
-      fk_item_id: 'irl-2',
-      fk_team_id: 'team-1',
-      submission_status: STATUS.submitted,
-    }
-
-    const received = scoreTeam(items, [foundIrl2], [receipt], 'team-1')
-    expect(received.official.IRL).toBe(7)
-    expect(received.pendingIrlPoints).toBe(0)
-
-    const unreceived = scoreTeam(items, [foundIrl2], [], 'team-1')
-    expect(unreceived.official.IRL).toBe(0)
-    expect(unreceived.pendingIrlPoints).toBe(7)
-    expect(unreceived.pendingIrlCount).toBe(1)
-
-    const receivedAgain = scoreTeam(items, [foundIrl2], [receipt], 'team-1')
-    expect(receivedAgain.official.IRL).toBe(7)
-    expect(receivedAgain.pendingIrlPoints).toBe(0)
-  })
-})
-
-describe('who can see submissions', () => {
-  const rows = [
-    { fk_team_id: 'team-1', submission_id: 'a' },
-    { fk_team_id: 'team-2', submission_id: 'b' },
-  ]
-
-  it('hides other teams from a player', () => {
-    expect(rowsForViewer(rows, { judge: false, teamId: 'team-1' })).toEqual([rows[0]])
-    expect(rowsForViewer(rows, { judge: false, teamId: null })).toEqual([])
-  })
-
-  it('shows every team to a judge', () => {
-    expect(rowsForViewer(rows, { judge: true, teamId: null })).toEqual(rows)
-  })
-})
-
-describe('receive IRL items', () => {
-  function attempt(
-    rowsFor: (ids: string[]) => { item_id: string; inserted: boolean }[],
-    over: { judgeId?: string | null; itemIds?: string[] } = {},
-  ) {
-    const calls: string[] = []
-    const input = {
-      judgeId: 'judgeId' in over ? over.judgeId ?? null : 'judge-1',
-      teamId: 'team-1',
-      itemIds: over.itemIds ?? ['irl-1'],
-      receive: async (ids: string[]): Promise<{ error: unknown; rows: { item_id: string; inserted: boolean }[] | null }> => {
-        calls.push(`receive:${ids.join(',')}`)
-        return { error: null, rows: rowsFor(ids) }
-      },
-      refresh: async () => { calls.push('refresh') },
-    }
-    return { input, calls }
-  }
-
-  it('does not let a player receive an item', async () => {
-    const { input, calls } = attempt(() => [])
-    input.judgeId = null
-    expect(await receiveIrlItems(input)).toBe(JUDGES_ONLY)
-    expect(calls).toEqual([])
-  })
-
-  it('awards the first judge and tells the second the item was already received', async () => {
-    const recorded = new Set<string>()
-    const receive = async (ids: string[]) => ({
-      error: null,
-      rows: ids.map((id) => {
-        if (recorded.has(id)) return { item_id: id, inserted: false }
-        recorded.add(id)
-        return { item_id: id, inserted: true }
-      }),
-    })
-    const first = attempt(() => [])
-    first.input.receive = receive
-    expect(await receiveIrlItems(first.input)).toBeNull()
-    const second = attempt(() => [])
-    second.input.judgeId = 'judge-2'
-    second.input.receive = receive
-    expect(await receiveIrlItems(second.input)).toBe(ALREADY_RECEIVED)
-    expect(recorded.size).toBe(1)
-  })
-
-  it('receives several items and reports the ones another judge already took', async () => {
-    const { input, calls } = attempt((ids) => ids.map((id) => ({
-      item_id: id,
-      inserted: id !== 'irl-2',
-    })), { itemIds: ['irl-1', 'irl-2', 'irl-1'] })
-    expect(await receiveIrlItems(input)).toBe(SOME_ALREADY_RECEIVED)
-    expect(calls[0]).toBe('receive:irl-1,irl-2')
-    expect(calls).toContain('refresh')
-  })
-
-  it('reports when none of the items could be received', async () => {
-    const { input } = attempt(() => [], { itemIds: ['photo-1'] })
-    expect(await receiveIrlItems(input)).toBe(NOTHING_RECEIVED)
-  })
-
-  it('receives every selected item in one call', async () => {
-    const { input, calls } = attempt(
-      (ids) => ids.map((id) => ({ item_id: id, inserted: true })),
-      { itemIds: ['irl-1', 'irl-2'] },
-    )
-    expect(await receiveIrlItems(input)).toBeNull()
-    expect(calls).toEqual(['receive:irl-1,irl-2', 'refresh'])
-  })
-
-  it('does not award points when the database refuses the caller', async () => {
-    const { input, calls } = attempt(() => [])
-    input.receive = async () => ({ error: { code: '42501', message: 'permission denied' }, rows: null })
-    expect(await receiveIrlItems(input)).toBe(PERMISSION_ERR)
-    expect(calls).toEqual([])
-  })
-
-  it('reports a definite database failure without treating it as a receipt', async () => {
-    const { input, calls } = attempt(() => [])
-    input.receive = async () => ({ error: { code: '23514', message: 'Only IRL items can be received' }, rows: null })
-    expect(await receiveIrlItems(input)).toBe(RECEIVE_ERR)
-    expect(calls).toEqual([])
-  })
-
-  it('keeps photo review off the IRL receipt path', () => {
-    expect(reviewAllowed(ITEM_TYPE.irl)).toBe(IRL_USE_RECEIVE)
-    expect(reviewAllowed(ITEM_TYPE.photo)).toBeNull()
-    expect(reviewAllowed(ITEM_TYPE.video)).toBeNull()
-    expect(reviewAllowed(ITEM_TYPE.any)).toBeNull()
-    expect(receiptsUnavailable({ code: 'PGRST205', message: 'irl_receipts' })).toBe(true)
-    expect(receiptsUnavailable({ code: 'PGRST202', message: 'Could not find the function public.unreceive_irl_item' })).toBe(true)
-    expect(receiptsUnavailable({ code: '42501', message: 'permission denied' })).toBe(false)
-  })
-})
-
-describe('unreceive IRL items', () => {
-  function attempt(over: { judgeId?: string | null } = {}) {
-    const calls: string[] = []
-    const input = {
-      judgeId: 'judgeId' in over ? over.judgeId ?? null : 'judge-1',
-      teamId: 'team-1',
-      itemId: 'irl-1',
-      unreceive: async (): Promise<{ error: unknown; deleted: boolean | null }> => {
-        calls.push('unreceive:irl-1')
-        return { error: null, deleted: true }
-      },
-      refresh: async () => { calls.push('refresh') },
-    }
-    return { input, calls }
-  }
-
-  it('does not let a player unreceive an item', async () => {
-    const { input, calls } = attempt({ judgeId: null })
-    expect(await unreceiveIrlItem(input)).toBe(JUDGES_ONLY)
-    expect(calls).toEqual([])
-  })
-
-  it('unreceives a received item and refreshes receipts', async () => {
-    const { input, calls } = attempt()
-    expect(await unreceiveIrlItem(input)).toBeNull()
-    expect(calls).toEqual(['unreceive:irl-1', 'refresh'])
-  })
-
-  it('treats an already unreceived item as current Not Received', async () => {
-    const { input, calls } = attempt()
-    input.unreceive = async () => {
-      calls.push('unreceive:irl-1')
-      return { error: null, deleted: false }
-    }
-    expect(await unreceiveIrlItem(input)).toBeNull()
-    expect(calls).toEqual(['unreceive:irl-1', 'refresh'])
-  })
-
-  it('does not change receipt status when the database refuses the caller', async () => {
-    const { input, calls } = attempt()
-    input.unreceive = async () => ({ error: { code: '42501', message: 'permission denied' }, deleted: null })
-    expect(await unreceiveIrlItem(input)).toBe(PERMISSION_ERR)
-    expect(calls).toEqual([])
-  })
-
-  it('reports a definite database failure without treating it as an unreceive', async () => {
-    const { input, calls } = attempt()
-    input.unreceive = async () => ({ error: { code: '23514', message: 'Only IRL items can be received' }, deleted: null })
-    expect(await unreceiveIrlItem(input)).toBe(UNRECEIVE_ERR)
-    expect(calls).toEqual([])
+  it('includes both scoring statuses from the database', () => {
+    expect(countsForScore({ submission_status: 'Submitted' })).toBe(true)
+    expect(countsForScore({ submission_status: 'Approved' })).toBe(true)
+    expect(countsForScore({ submission_status: 'Rejected' })).toBe(false)
   })
 })
 
 describe('video size and type', () => {
-  it('allows a video at the 50 MB limit', () => {
-    expect(videoSizeError(MAX_VIDEO_BYTES)).toBeNull()
+  it('allows a video at the 100 MiB limit', () => {
+    expect(videoSizeError(100 * 1024 * 1024)).toBeNull()
   })
 
-  it('rejects a video one byte over 50 MB', () => {
-    expect(videoSizeError(MAX_VIDEO_BYTES + 1)).toBe('That video is too large. Choose one under 50 MB.')
+  it('rejects a video one byte over 100 MiB', () => {
+    expect(videoSizeError(100 * 1024 * 1024 + 1)).toBe(
+      'That video is too large. Choose one that’s 100 MB or smaller.',
+    )
   })
 
   it('rejects a non-video mime type', () => {
@@ -962,127 +904,152 @@ describe('video size and type', () => {
 })
 
 describe('checkOffTeamItem', () => {
-  function checkInput(over: Partial<Parameters<typeof checkOffTeamItem>[0]> = {}) {
-    const calls: string[] = []
-    const notices: string[] = []
-    const input: Parameters<typeof checkOffTeamItem>[0] = {
-      itemId: 'item-1',
-      teamId: 'team-1',
-      playerId: 'player-1',
-      lookup: async () => {
-        calls.push('lookup')
-        return over.lookup ? over.lookup() : { error: null, photoPath: 'team-1/old.jpg' }
-      },
-      saveRow: async () => {
-        calls.push('save')
-        return over.saveRow ? over.saveRow() : { error: null, previousPath: 'team-1/old.jpg' }
-      },
-      removeFile: async (path) => {
-        calls.push(`remove:${path}`)
-        return { error: null }
-      },
-      refresh: async () => { calls.push('refresh') },
-      notify: (message) => { notices.push(message) },
-    }
-    return { input, calls, notices }
-  }
-
-  it('saves a checkoff without uploading a file and then removes the previous path', async () => {
-    const { input, calls } = checkInput()
+  it('saves a checkoff without touching storage', async () => {
+    const { input, calls } = submissionInput({}, null)
     expect(await checkOffTeamItem(input)).toBeNull()
-    expect(calls).toEqual(['lookup', 'save', 'refresh', 'remove:team-1/old.jpg'])
+    expect(calls).toEqual(['lookup', 'save:null', 'refresh'])
   })
 
-  it('does not delete a previous file when the checkoff save fails', async () => {
-    const { input, calls } = checkInput({
-      saveRow: async () => ({ error: { message: 'Submissions are not open' }, previousPath: null }),
+  it('keeps the checkoff when removing the old file fails', async () => {
+    const { input, calls, notices } = submissionInput({
+      removeFile: async () => ({ error: Error('offline') }),
+    })
+    expect(await checkOffTeamItem(input)).toBeNull()
+    expect(calls).toEqual([
+      'lookup', 'save:null', 'refresh', 'remove:team-1/old.jpg',
+    ])
+    expect(notices).toEqual([OLD_FILE_ERR])
+  })
+
+  it('preserves a closed-window rejection', async () => {
+    const { input, calls } = submissionInput({
+      saveRow: async () => ({ error: { message: SUBMISSIONS_CLOSED } }),
     })
     expect(await checkOffTeamItem(input)).toBe(SUBMISSIONS_CLOSED)
-    expect(calls).toEqual(['lookup', 'save'])
+    expect(calls).toEqual(['lookup', 'save:null'])
+  })
+
+  it('refreshes a timed-out initial checkoff without retrying', async () => {
+    const { input, calls } = submissionInput({
+      saveRow: async () => { throw Error('timeout') },
+    }, null)
+    expect(await checkOffTeamItem(input)).toBe(CONNECTION_UNSURE)
+    expect(calls).toEqual(['lookup', 'save:null', 'refresh'])
+  })
+
+  it('removes media if a checkoff commits before timeout', async () => {
+    const checked = {
+      ...oldVideo, kind: 'checkoff', media_path: null, revision: 'new',
+    } as const
+    let current: typeof oldVideo | typeof checked = oldVideo
+    const { input, calls } = submissionInput({
+      lookup: async () => ({ error: null, current }),
+      saveRow: async () => {
+        current = checked
+        throw Error('timeout')
+      },
+    }, oldVideo)
+    const remove = vi.spyOn(input, 'removeFile')
+    expect(await checkOffTeamItem(input)).toBe(CONNECTION_UNSURE)
+    expect(calls).toEqual([
+      'lookup', 'save:null', 'lookup', 'refresh', 'remove:team-1/old.mov',
+    ])
+    expect(remove).toHaveBeenCalledExactlyOnceWith(oldVideo.media_path, 'video')
+  })
+
+  it('keeps media if the read precedes a late checkoff commit', async () => {
+    let committed = false
+    const { input, calls } = submissionInput({
+      saveRow: async () => { throw Error('timeout') },
+      lookup: async () => ({
+        error: null,
+        current: committed
+          ? { ...oldPhoto, kind: 'checkoff', media_path: null, revision: 'new' }
+          : oldPhoto,
+      }),
+      refresh: async () => { committed = true },
+    })
+    expect(await checkOffTeamItem(input)).toBe(CONNECTION_UNSURE)
+    expect(calls).toEqual(['lookup', 'save:null', 'lookup', 'refresh'])
+  })
+
+  it('keeps the file when the checkoff readback fails', async () => {
+    const { input, calls } = submissionInput({
+      lookup: vi.fn()
+        .mockResolvedValueOnce({ error: null, current: oldPhoto })
+        .mockRejectedValueOnce(Error('offline')),
+      saveRow: async () => { throw Error('timeout') },
+    })
+    expect(await checkOffTeamItem(input)).toBe(CONNECTION_UNSURE)
+    expect(calls).toEqual(['lookup', 'save:null', 'lookup', 'refresh'])
+  })
+
+  it('preserves a permission error on a checkoff', async () => {
+    const { input, calls } = submissionInput({
+      saveRow: async () => ({ error: { code: '42501' } }),
+    })
+    expect(await checkOffTeamItem(input)).toBe(PERMISSION_ERR)
+    expect(calls).toEqual(['lookup', 'save:null'])
   })
 
   it('stops before save when the current submission was already accepted', async () => {
-    const { input, calls } = checkInput({
-      lookup: async () => ({ error: { code: '23514', message: PHOTO_ACCEPTED }, photoPath: null }),
+    const { input, calls } = submissionInput({
+      lookup: async () => ({
+        error: null,
+        current: {
+          kind: 'checkoff', media_path: null, revision: 'reviewed',
+          submission_status: STATUS.accepted,
+        },
+      }),
     })
     expect(await checkOffTeamItem(input)).toBe(PHOTO_ACCEPTED)
-    expect(calls).toEqual(['lookup'])
+    expect(calls).toEqual(['lookup', 'refresh'])
   })
 })
 
 describe('saveTeamVideo', () => {
-  const video = new File([new Uint8Array([1, 2, 3])], 'clip.mp4', { type: 'video/mp4' })
+  it('rejects a misleading video extension before uploading', async () => {
+    const mislabeled = new File([], 'clip.mp4', { type: 'image/jpeg' })
+    const { input, calls } = submissionInput()
+    const error = await saveTeamVideo(input, mislabeled)
+    expect(error).toBe('That file isn’t a video this phone can use')
+    expect(calls).toEqual([])
+  })
 
-  function videoInput(over: Partial<{
-    file: File
-    lookup: () => Promise<{ error: unknown; photoPath: string | null }>
-    saveRow: Parameters<typeof saveTeamVideo>[0]['saveRow']
-  }> = {}) {
-    const calls: string[] = []
-    const notices: string[] = []
-    const input: Parameters<typeof saveTeamVideo>[0] = {
-      file: over.file ?? video,
-      itemId: 'item-1',
-      teamId: 'team-1',
-      playerId: 'player-1',
-      lookup: async () => {
-        calls.push('lookup')
-        return over.lookup ? over.lookup() : { error: null, photoPath: 'team-1/old.jpg' }
-      },
-      uploadNew: async (path, file) => {
-        calls.push(`upload:${path}:${file.type}`)
-        return { error: null }
-      },
-      saveRow: async (row) => {
-        calls.push(`save:${row.photo_path}`)
-        return over.saveRow
-          ? over.saveRow(row)
-          : { error: null, previousPath: 'team-1/old.jpg' }
-      },
-      removeFile: async (path) => {
-        calls.push(`remove:${path}`)
-        return { error: null }
-      },
-      refresh: async () => { calls.push('refresh') },
-      notify: (message) => { notices.push(message) },
-    }
-    return { input, calls, notices }
-  }
+  it.each([
+    ['video/webm', 'webm'],
+    ['video/quicktime', 'mov'],
+  ])('uses the %s extension instead of the filename', async (type, ext) => {
+    const { input, calls } = submissionInput()
+    const clip = new File([], 'clip.mp4', { type })
+    expect(await saveTeamVideo(input, clip)).toBeNull()
+    expect(calls).toContain(`upload:${ext}`)
+  })
 
   it('uploads the original video without shrinking and deletes the previous file after save', async () => {
-    const { input, calls } = videoInput()
-    expect(await saveTeamVideo(input)).toBeNull()
-    expect(calls[0]).toBe('lookup')
-    expect(calls[1]).toMatch(/^upload:team-1\/item-1-\d+\.mp4:video\/mp4$/)
-    expect(calls[2]).toMatch(/^save:team-1\/item-1-\d+\.mp4$/)
-    expect(calls[3]).toBe('refresh')
-    expect(calls[4]).toBe('remove:team-1/old.jpg')
+    const { input, calls } = submissionInput({}, oldVideo)
+    const upload = vi.spyOn(input, 'uploadNew')
+    const remove = vi.spyOn(input, 'removeFile')
+    expect(await saveTeamVideo(input, video)).toBeNull()
+    expect(upload.mock.calls[0][2]).toBe(video)
+    expect(calls).toEqual([
+      'lookup', 'upload:mp4', 'save:team-1/new.mp4', 'refresh',
+      'remove:team-1/old.mov',
+    ])
+    expect(remove).toHaveBeenCalledExactlyOnceWith('team-1/old.mov', 'video')
   })
 
   it('rejects a non-video file before lookup or upload', async () => {
-    const { input, calls } = videoInput({
-      file: new File([new Uint8Array([1])], 'nope.jpg', { type: 'image/jpeg' }),
-    })
-    expect(await saveTeamVideo(input)).toBe('That file isn’t a video this phone can use')
+    const { input, calls } = submissionInput()
+    expect(await saveTeamVideo(input, file)).toBe('That file isn’t a video this phone can use')
     expect(calls).toEqual([])
   })
 
   it('removes only the new file when the submission window is closed', async () => {
-    let lookups = 0
-    const { input, calls } = videoInput({
-      lookup: async () => {
-        lookups += 1
-        return { error: null, photoPath: 'team-1/old.jpg' }
-      },
+    const { input, calls } = submissionInput({
       saveRow: async () => ({ error: { message: 'Submissions are not open' } }),
     })
-    expect(await saveTeamVideo(input)).toBe(SUBMISSIONS_CLOSED)
-    expect(lookups).toBe(2)
-    expect(calls[0]).toBe('lookup')
-    expect(calls[1]).toMatch(/^upload:team-1\/item-1-\d+\.mp4:video\/mp4$/)
-    expect(calls[2]).toMatch(/^save:team-1\/item-1-\d+\.mp4$/)
-    expect(calls[3]).toBe('lookup')
-    expect(calls[4]).toMatch(/^remove:team-1\/item-1-\d+\.mp4$/)
-    expect(calls).not.toContain('remove:team-1/old.jpg')
+    expect(await saveTeamVideo(input, video)).toBe(SUBMISSIONS_CLOSED)
+    expect(calls).toEqual(['lookup', 'upload:mp4', 'save:team-1/new.mp4', 'lookup', 'remove:team-1/new.mp4'])
   })
 })
